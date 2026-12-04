@@ -104,7 +104,11 @@ services:
     container_name: techdebt-cloudpub-sonar
     environment:
       TOKEN: ${CLOUDPUB_TOKEN:-}
-    command: ["publish", "http", "sonarqube:9000", "--name", "techdebt-sonar", "--auth", "basic"]
+    # Внешний пароль CloudPub отключён: страница входа запрашивалась при каждом
+    # открытии и пароль от неё неизвестен. Вход теперь только в самом SonarQube
+    # (admin и ваш пароль). Нужен пароль на адрес — включите авторизацию для
+    # публикации techdebt-sonar в личном кабинете CloudPub: CLI её не сбрасывает.
+    command: ["publish", "http", "sonarqube:9000", "--name", "techdebt-sonar", "--auth", "none"]
     volumes:
       - cloudpub_sonar_config:/home/cloudpub
     depends_on:

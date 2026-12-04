@@ -1,6 +1,10 @@
-FROM python:3.12-slim-bookworm
+# Источник sonar-scanner: готовый сканер из официального образа Docker Hub.
+# Скачивание с binaries.sonarsource.com не работает (CloudFront отдаёт 403),
+# поэтому берём файлы из уже собранного образа.
+# Тег имеет вид <версия CLI-обёртки>_<версия sonar-scanner>: 11.1.1.1661_6.2.1.
+FROM sonarsource/sonar-scanner-cli:11.1.1.1661_6.2.1 AS scanner
 
-ARG SONAR_SCANNER_VERSION=6.2.1.4610
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     SONAR_SCANNER_HOME=/opt/sonar-scanner \
@@ -13,14 +17,9 @@ RUN apt-get update \
         git \
         nodejs \
         openjdk-17-jre-headless \
-        unzip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL -o /tmp/sonar-scanner.zip \
-        "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VERSION}-linux-x64.zip" \
-    && unzip -q /tmp/sonar-scanner.zip -d /opt \
-    && mv "/opt/sonar-scanner-${SONAR_SCANNER_VERSION}-linux-x64" "$SONAR_SCANNER_HOME" \
-    && rm /tmp/sonar-scanner.zip
+COPY --from=scanner /opt/sonar-scanner /opt/sonar-scanner
 
 WORKDIR /app
 

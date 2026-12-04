@@ -77,8 +77,9 @@ docker compose up -d --build db sonarqube api dashboard
 | api | http://127.0.0.1:8000 | запуск проверок, доступен только с этой машины |
 
 Снаружи (после запуска с профилем `cloudpub`, см. раздел ниже) доступны два адреса:
-дашборд и веб-интерфейс SonarQube за Basic Auth. Локальный http://localhost:9000
-работает всегда, даже без CloudPub.
+дашборд и веб-интерфейс SonarQube. Пароля CloudPub на них нет — в SonarQube вход
+свой (`admin` и ваш пароль). Локальный http://localhost:9000 работает всегда,
+даже без CloudPub.
 
 Состояние: `docker compose ps`. Если порт 9000 занят старым контейнером SonarQube,
 остановите его: `docker stop <имя-контейнера>`.
@@ -137,15 +138,62 @@ docker compose run --rm pipeline sonar
 docker compose run --rm pipeline explain
 ```
 
-### Остановка и обновление
+### Остановка и повторный запуск
+
+Профиль `--profile cloudpub` указывайте всегда, если стек поднимали с публичными
+туннелями: без профиля Compose не видит `cloudpub` и `cloudpub_sonar` и оставляет
+их работать снаружи.
+
+**Остановить.** Данные и адреса CloudPub сохраняются.
 
 ```bash
-docker compose ps                            # состояние сервисов
-docker compose logs -f sonarqube             # логи SonarQube
-docker compose logs -f api                   # логи проверок
-docker compose up -d --build api dashboard   # обновить интерфейс и API
-docker compose --profile cloudpub down       # остановить всё, включая туннели; данные сохраняются
-docker compose --profile cloudpub down -v    # дополнительно удалить данные SonarQube, PostgreSQL и адреса туннелей
+docker compose --profile cloudpub stop       # контейнеры остановлены, но не удалены
+docker compose --profile cloudpub ps         # все сервисы должны быть в статусе Exited
+```
+
+`stop` — самый безопасный вариант: после него `up -d` поднимает всё за секунды.
+
+**Убрать контейнеры и сеть.** Данные SonarQube, PostgreSQL и адреса туннелей остаются.
+
+```bash
+docker compose --profile cloudpub down
+```
+
+**Запустить снова.**
+
+```bash
+docker compose --profile cloudpub up -d              # обычный запуск, без пересборки
+docker compose --profile cloudpub up -d --build      # после правок кода, Dockerfile или зависимостей
+```
+
+SonarQube после старта поднимается 2–3 минуты; `api` и дашборд ждут его и начнут
+отвечать позже. Порядок проверки:
+
+```bash
+docker compose --profile cloudpub ps                  # db — healthy, остальные — Up
+docker compose logs -f sonarqube                      # ждём "SonarQube is operational"
+docker compose logs --tail 30 cloudpub cloudpub_sonar # здесь публичные адреса
+docker compose logs -f api                            # логи проверок
+```
+
+Публичные адреса после `stop`/`down`/`up` не меняются. Они теряются только при
+удалении томов (`down -v`, `docker volume prune`), смене `CLOUDPUB_TOKEN` или
+удалении публикации в кабинете CloudPub — в этом случае адрес придётся заново
+взять из логов туннеля.
+
+> Не выполняйте `docker volume prune` и `docker system prune --volumes`: они стирают
+> базу SonarQube, PostgreSQL и конфиги туннелей, то есть и данные, и адреса.
+>
+> У `db`, `sonarqube` и `dashboard` нет restart-политики, поэтому после перезагрузки ПК
+> или Docker Desktop проверяйте `docker compose --profile cloudpub ps` и поднимайте
+> стек командой `up -d` заново.
+
+Только туннели, без остановки самого стека (локальные адреса продолжают работать,
+снаружи — нет):
+
+```bash
+docker compose --profile cloudpub stop cloudpub cloudpub_sonar
+docker compose --profile cloudpub up -d cloudpub cloudpub_sonar
 ```
 
 На Linux перед первым запуском может понадобиться:
@@ -183,8 +231,10 @@ CloudPub даёт публичные HTTPS-адреса без проброса 
 
 ### Второй туннель: SonarQube
 
-Сервис `cloudpub_sonar` публикует веб-интерфейс SonarQube и защищён Basic Auth CloudPub.
-Он запускается тем же профилем `cloudpub` и поднимается вместе со стеком.
+Сервис `cloudpub_sonar` публикует веб-интерфейс SonarQube. Он запускается тем же
+профилем `cloudpub` и поднимается вместе со стеком. Пароль CloudPub на этом адресе
+отключён (`--auth none`), чтобы страница входа не запрашивалась при каждом открытии;
+входить нужно в сам SonarQube — `admin` и ваш пароль.
 
 ```bash
 docker compose --profile cloudpub up -d --build db sonarqube api dashboard cloudpub cloudpub_sonar
@@ -192,20 +242,24 @@ docker compose logs -f cloudpub_sonar     # здесь появится адре
 ```
 
 В логе будет строка вида
-`Сервис опубликован: http://sonarqube:9000 -> https://<имя>.cloudpub.ru:443` — это адрес
-веб-интерфейса SonarQube. При открытии браузер спросит логин и пароль Basic Auth
-(учётная запись CloudPub), после этого откроется обычная страница входа SonarQube
+`Сервис опубликован: [techdebt-sonar] http://sonarqube:9000 -> https://<имя>.cloudpub.ru:443` —
+это адрес веб-интерфейса SonarQube. Открывается сразу страница входа SonarQube
 (`admin` и ваш пароль). Внутри: **Projects** → проект с ключом
 `<PROJECT_KEY>-<owner>-<repo>` → Issues, Measures, Quality Gate.
 
 Туннель SonarQube использует отдельный том `cloudpub_sonar_config`, поэтому адрес дашборда
 не меняется. Адреса обоих туннелей переживают перезапуск контейнеров.
 
-> Важно: SonarQube показывает исходный код всех проанализированных проектов и имеет
-> административный доступ. Не публикуйте его без `--auth basic`, не оставляйте пароль
-> `admin` и не выключайте туннель через `stop`, если не хотите, чтобы интерфейс оставался
-> доступен снаружи. Сканирование при этом всегда идёт по внутреннему адресу
-> `http://sonarqube:9000` и от публикации не зависит.
+> Важно: без пароля CloudPub адрес SonarQube доступен всем, кто его знает, — видны
+> проекты и исходный код, а форма входа принимает попытки подбора. Сканирование всегда
+> идёт по внутреннему адресу `http://sonarqube:9000` и от публикации не зависит.
+>
+> Если нужен пароль на сам адрес, включите авторизацию для публикации `techdebt-sonar`
+> в личном кабинете CloudPub (тип `basic` или `form`). Из CLI её сменить нельзя:
+> флаг `--auth` при повторном запуске уже существующей публикации серверные настройки
+> авторизации не перезаписывает (так было и с `--username` / `--password`: они уходят
+> в адрес бэкенда, а не в пароль публикации). Чтобы туннель не висел снаружи без
+> присмотра, останавливайте его: `docker compose --profile cloudpub stop cloudpub_sonar`.
 
 > Публичный адрес дашборда доступен всем, у него нет авторизации: любой, кто знает ссылку,
 > может запускать проверки и расходовать кредиты GigaChat. Для постоянного хостинга
@@ -281,3 +335,7 @@ http://localhost:5173. Данные в dev-режиме отдаёт плаги�
   API — `API_PORT` (по умолчанию 8000):
   `DASHBOARD_PORT=8082 docker compose up -d dashboard`.
 - **GigaChat вернул ошибку** — проверьте `GIGACHAT_CREDENTIALS` и доступ к API.
+- **Сборка падает на строке `curl ... binaries.sonarsource.com` с `exit code: 22`** —
+  сайт раздачи сканера отдаёт 403 (в том числе по гео-признаку). В `docker/pipeline.Dockerfile`
+  сканер уже копируется из образа `sonarsource/sonar-scanner-cli` на Docker Hub, поэтому
+  достаточно обновить базу: `docker compose build --pull api`.
