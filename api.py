@@ -67,7 +67,8 @@ _active_job_id = None
 # История проверок: data/projects/<проект>/ и общий индекс для дашборда
 PROJECTS_DIR = pipeline.DATA_DIR / "projects"
 PROJECTS_INDEX_PATH = PROJECTS_DIR / "index.json"
-# Проекты, удалённые из истории: остаются в SonarQube, но в списке не показываются.
+# Проекты, удалённые из истории, но ещё присутствующие в SonarQube: показывать их
+# в списке нельзя. Запись живёт только до успешного удаления из SonarQube.
 PROJECTS_HIDDEN_PATH = PROJECTS_DIR / "hidden.json"
 PROJECTS_HISTORY_LIMIT = 50
 
@@ -267,6 +268,53 @@ def workspace_dir_for_project(entry, project_key):
     return directory
 
 
+def delete_sonar_project(project_key):
+    """Удаляет проект из SonarQube.
+
+    Возвращает "deleted" (удалён), "missing" (его уже нет) или "unavailable"
+    (SonarQube недоступен или токен не может удалять проекты).
+    """
+    sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
+    sonar_token = pipeline.read_setting("SONAR_TOKEN")
+    if not sonar_token:
+        return "unavailable"
+    try:
+        pipeline.require_requests()
+        response = pipeline.requests.post(
+            f"{sonar_url.rstrip('/')}/api/projects/delete",
+            params={"project": project_key},
+            auth=(sonar_token, ""),
+            timeout=10,
+        )
+    except pipeline.PipelineError:
+        return "unavailable"
+    except pipeline.requests.RequestException:
+        return "unavailable"
+    if response.status_code == 204:
+        return "deleted"
+    if response.status_code == 404:
+        return "missing"
+    return "unavailable"
+
+
+def purge_hidden_projects():
+    """Дочищает проекты, удалённые старой версией: убирает их из SonarQube и
+    из hidden.json. Если в истории или в data/projects проект ещё есть, запись
+    остаётся, чтобы он не появился в списке раньше времени."""
+    hidden = read_hidden_projects()
+    if not hidden:
+        return
+    saved = {item.get("project_key") for item in read_projects_index()}
+    remaining = []
+    for key in hidden:
+        if key in saved or (PROJECTS_DIR / safe_dir_name(key)).is_dir():
+            remaining.append(key)
+        elif delete_sonar_project(key) == "unavailable":
+            remaining.append(key)
+    if set(remaining) != set(hidden):
+        write_hidden_projects(remaining)
+
+
 def sonar_components():
     """Все проекты, которые уже есть в SonarQube. Без доступного SonarQube — пусто."""
     sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
@@ -288,6 +336,7 @@ def build_projects_list():
         if item.get("project_key")
     }
     prefix = f"{project_prefix()}-"
+    purge_hidden_projects()
     hidden = set(read_hidden_projects())
     items = []
     seen = set()
@@ -559,13 +608,20 @@ def delete_project(project_key: str, _user=Depends(current_user)):
                 encoding="utf-8",
             )
 
-        hide_project(project_key)
+        # Полное удаление: проект убирается и из SonarQube, а не только из
+        # списка. Если SonarQube недоступен, ключ временно скрывается —
+        # purge_hidden_projects() дочистит его при следующем запросе списка.
+        sonar_state = delete_sonar_project(project_key)
+        if sonar_state == "unavailable":
+            hide_project(project_key)
+        else:
+            unhide_project(project_key)
 
         # Убираем последнюю проверку из корня data/, иначе дашборд продолжает
         # показывать удалённый проект, когда история пуста.
         sync_latest_result()
 
-    return {"status": "deleted", "project_key": project_key}
+    return {"status": "deleted", "project_key": project_key, "sonarqube": sonar_state}
 
 
 @app.post("/api/projects/{project_key}/data")

@@ -353,16 +353,16 @@ function App() {
     [projects],
   );
 
-  // Удаление из истории: убирает папку проекта из data/projects и скрывает проект
-  // из списка (в SonarQube он остаётся, повторная проверка вернёт его обратно).
+  // Полное удаление: папка проекта в data/projects, все проверки, скачанный код
+  // (workspace/) и сам проект в SonarQube.
   const handleDeleteProject = useCallback(async () => {
     const project = projects.find((item) => item.directory === activeDirectory) ?? null;
     if (!project || deleting) return;
 
     const label = project.repo || project.project_key;
     const confirmed = window.confirm(
-      `Удалить «${label}» из истории проверок?\n\n` +
-        'Сохранённые отчёты, все проверки и скачанный код проекта (workspace/) будут удалены.',
+      `Удалить «${label}»?\n\n` +
+        'Проект будет удалён из истории проверок, из SonarQube и вместе со скачанным кодом (workspace/).',
     );
     if (!confirmed) return;
 
@@ -632,7 +632,7 @@ function App() {
                 onClick={handleDeleteProject}
                 disabled={deleting}
               >
-                {deleting ? 'Удаляю…' : 'Удалить из истории'}
+                {deleting ? 'Удаляю…' : 'Удалить проект'}
               </button>
             )}
 

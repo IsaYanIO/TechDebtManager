@@ -75,6 +75,21 @@ docker compose up -d --build db sonarqube api dashboard
 
 Первая сборка занимает несколько минут, SonarQube стартует 2–3 минуты.
 
+> **Если сборка зависает на шаге `FROM node:22-alpine`.** Флаг `--build` для
+> дашборда каждый раз скачивает этот базовый образ с Docker Hub (десятки
+> мегабайт). На медленном канале загрузка может идти десятки минут. После
+> первой успешной сборки пересобирайте образы локально:
+>
+> ```bash
+> bash scripts/rebuild-local.sh          # фронтенд + api поверх готовых образов
+> docker compose --profile cloudpub up -d
+> ```
+>
+> Скрипт собирает фронтенд локальным Node и копирует новые файлы поверх
+> образов `techdebtmanager-pipeline` и `techdebtmanager-dashboard`, не обращаясь
+> к Docker Hub. Полная сборка (`--build`) нужна только после правок
+> `requirements.txt`, Dockerfile или версий базовых образов.
+
 | Сервис | Адрес | Назначение |
 | --- | --- | --- |
 | dashboard | http://localhost:8081 | интерфейс и окно проверки репозитория |
@@ -201,7 +216,8 @@ docker compose --profile cloudpub down
 
 ```bash
 docker compose --profile cloudpub up -d              # обычный запуск, без пересборки
-docker compose --profile cloudpub up -d --build      # после правок кода, Dockerfile или зависимостей
+bash scripts/rebuild-local.sh                        # после правок кода: быстро, без Docker Hub
+docker compose --profile cloudpub up -d --build      # полная сборка: после правок Dockerfile/зависимостей
 ```
 
 SonarQube после старта поднимается 2–3 минуты; `api` и дашборд ждут его и начнут
@@ -253,7 +269,8 @@ CloudPub даёт публичные HTTPS-адреса без проброса 
 2. Запустите стек с профилем `cloudpub`:
 
    ```bash
-   docker compose --profile cloudpub up -d --build
+   docker compose --profile cloudpub up -d            # образы уже собраны
+   docker compose --profile cloudpub up -d --build    # только первая сборка
    ```
 
 3. Посмотрите публичный адрес в логах:

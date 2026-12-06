@@ -17,6 +17,9 @@ __pycache__/
 # Скачанный код репозиториев
 workspace/
 
+# Локальная пересборка образов (scripts/rebuild-local.sh)
+.build-local/
+
 # Node
 node_modules/
 dist/
