@@ -252,11 +252,13 @@ export default function CheckDialog({
         </header>
 
         {!job && !summary && (
-          <form className="check-form" onSubmit={handleSubmit}>
+          <form className="check-form" onSubmit={handleSubmit} autoComplete="off">
             <label>
               Ссылка на репозиторий
               <input
                 type="url"
+                name="repo-url"
+                autoComplete="off"
                 placeholder="https://github.com/owner/repo"
                 value={repoUrl}
                 onChange={(event) => setRepoUrl(event.target.value)}
@@ -270,6 +272,10 @@ export default function CheckDialog({
                 Ветка (необязательно)
                 <input
                   type="text"
+                  name="repo-branch"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
                   placeholder="main"
                   value={branch}
                   onChange={(event) => setBranch(event.target.value)}
@@ -279,6 +285,10 @@ export default function CheckDialog({
                 Токен GitHub/GitLab (необязательно)
                 <input
                   type="password"
+                  name="repo-access-token"
+                  autoComplete="new-password"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
                   placeholder="для приватных репозиториев"
                   value={token}
                   onChange={(event) => setToken(event.target.value)}
