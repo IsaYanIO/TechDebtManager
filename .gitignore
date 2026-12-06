@@ -21,3 +21,10 @@ workspace/
 node_modules/
 dist/
 *.log
+
+# Результаты проверок по проектам
+data/projects/
+
+# База авторизации и стартовый пароль
+data/auth.db
+data/auth_initial_password.txt

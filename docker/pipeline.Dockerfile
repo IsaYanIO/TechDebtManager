@@ -4,11 +4,18 @@
 # Тег имеет вид <версия CLI-обёртки>_<версия sonar-scanner>: 11.1.1.1661_6.2.1.
 FROM sonarsource/sonar-scanner-cli:11.1.1.1661_6.2.1 AS scanner
 
+# .NET SDK нужен для анализа C#/VB.NET: Roslyn-анализатор работает только
+# через Scanner for MSBuild, обычный sonar-scanner эти файлы игнорирует.
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS dotnet
+
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     SONAR_SCANNER_HOME=/opt/sonar-scanner \
-    PATH=/opt/sonar-scanner/bin:$PATH
+    PATH=/opt/sonar-scanner/bin:/root/.dotnet/tools:$PATH \
+    DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -17,9 +24,17 @@ RUN apt-get update \
         git \
         nodejs \
         openjdk-17-jre-headless \
+        libicu72 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=scanner /opt/sonar-scanner /opt/sonar-scanner
+COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
+
+# 11.3.0 — последняя версия Scanner for .NET, совместимая с SonarQube 9.9
+# (12.x требует SonarQube 2025.1+).
+RUN ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+    && dotnet tool install --global dotnet-sonarscanner --version 10.4.1 \
+    && dotnet tool list --global
 
 WORKDIR /app
 
@@ -28,6 +43,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 COPY api.py .
+COPY auth.py .
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--help"]

@@ -7,29 +7,77 @@ clone -> SonarQube -> GigaChat. Задачи выполняются в фоно�
 состояние хранится в памяти процесса, одновременно идёт одна проверка.
 """
 
+import json
+import os
 import re
+import secrets
+import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+import auth
 import main as pipeline
 
 pipeline.load_env_file(pipeline.BASE_DIR / ".env")
 
 app = FastAPI(title="TechDebtManager API", version="1.0.0")
 
+AUTH_USERNAME = (os.environ.get("AUTH_USERNAME") or "Admin").strip() or "Admin"
+# Пароль не хранится в коде: если AUTH_PASSWORD не задан, он генерируется при
+# создании учётной записи и пишется в data/auth_initial_password.txt.
+AUTH_PASSWORD = (os.environ.get("AUTH_PASSWORD") or "").strip()
+AUTH_PASSWORD_FILE = pipeline.DATA_DIR / "auth_initial_password.txt"
+
+
+def bootstrap_auth():
+    """Гарантирует, что в базе есть учётная запись из AUTH_USERNAME / AUTH_PASSWORD."""
+    auth.init_db()
+
+    # Пароль из .env задаёт только первый вход; сменённый в дашборде пароль
+    # при перезапуске не перезаписывается.
+    if auth.user_exists(AUTH_USERNAME):
+        return
+
+    password = AUTH_PASSWORD
+    if not password:
+        password = secrets.token_urlsafe(12)
+        AUTH_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        AUTH_PASSWORD_FILE.write_text(
+            f"{AUTH_USERNAME}: {password}\n",
+            encoding="utf-8",
+        )
+
+    auth.set_credentials(AUTH_USERNAME, password)
+    print(f"[auth] Учётная запись {AUTH_USERNAME} готова", flush=True)
+    if not AUTH_PASSWORD:
+        print(f"[auth] Пароль записан в {AUTH_PASSWORD_FILE}", flush=True)
+
+
+bootstrap_auth()
+
 _jobs = {}
 _lock = threading.Lock()
 _active_job_id = None
+
+# История проверок: data/projects/<проект>/ и общий индекс для дашборда
+PROJECTS_DIR = pipeline.DATA_DIR / "projects"
+PROJECTS_INDEX_PATH = PROJECTS_DIR / "index.json"
+# Проекты, удалённые из истории: остаются в SonarQube, но в списке не показываются.
+PROJECTS_HIDDEN_PATH = PROJECTS_DIR / "hidden.json"
+PROJECTS_HISTORY_LIMIT = 50
 
 
 class CheckRequest(BaseModel):
     repo_url: str = Field(min_length=8, max_length=500)
     branch: str | None = Field(default=None, max_length=200)
     git_token: str | None = Field(default=None, max_length=500)
+    # Повторная проверка: ключ проекта из истории, чтобы результат лёг в ту же папку.
+    project_key: str | None = Field(default=None, max_length=120)
 
 
 def now():
@@ -48,8 +96,250 @@ def project_key_for(owner, repo):
     return slug[:120] or pipeline.DEFAULT_PROJECT_KEY
 
 
-def run_job(job_id, repo_url, branch, git_token):
+def safe_dir_name(project_key):
+    return re.sub(r"[^A-Za-z0-9_.:-]+", "-", project_key).strip("-.") or "project"
+
+
+def read_projects_index():
+    """Список ранее просканированных проектов (сначала самые свежие)."""
+    try:
+        entries = json.loads(PROJECTS_INDEX_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return entries if isinstance(entries, list) else []
+
+
+def read_hidden_projects():
+    try:
+        entries = json.loads(PROJECTS_HIDDEN_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [key for key in entries if isinstance(key, str)] if isinstance(entries, list) else []
+
+
+def write_hidden_projects(keys):
+    PROJECTS_HIDDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROJECTS_HIDDEN_PATH.write_text(
+        json.dumps(sorted(set(keys)), indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def hide_project(project_key):
+    keys = read_hidden_projects()
+    if project_key not in keys:
+        keys.append(project_key)
+    write_hidden_projects(keys)
+
+
+def unhide_project(project_key):
+    keys = read_hidden_projects()
+    if project_key in keys:
+        write_hidden_projects([key for key in keys if key != project_key])
+
+
+def read_project_runs(directory):
+    try:
+        entries = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return entries if isinstance(entries, list) else []
+
+
+def new_run_id(directory):
+    """Имя папки проверки: время в UTC, без двоеточий (Windows-совместимо)."""
+    base = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    run_id = base
+    attempt = 2
+    while (directory / "runs" / run_id).exists():
+        run_id = f"{base}-{attempt}"
+        attempt += 1
+    return run_id
+
+
+def save_project_result(project_key, repo, duration_seconds, issues, repo_url=None):
+    """Сохраняет проверку в data/projects/<проект>/runs/<время> и обновляет индексы."""
+    directory = PROJECTS_DIR / safe_dir_name(project_key)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    run_id = new_run_id(directory)
+    run_dir = directory / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    for source in (pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH):
+        if source.exists():
+            # Самый свежий результат — рядом с папками проверок, история — в runs/.
+            shutil.copy2(source, directory / source.name)
+            shutil.copy2(source, run_dir / source.name)
+
+    scanned_at = now()
+
+    entry = {
+        "project_key": project_key,
+        "directory": directory.name,
+        "run": run_id,
+        "repo": repo,
+        "repo_url": repo_url or f"https://github.com/{repo}",
+        "scanned_at": scanned_at,
+        "duration_seconds": duration_seconds,
+        "issues": issues,
+    }
+
+    runs = [item for item in read_project_runs(directory) if item.get("run") != run_id]
+    runs.insert(
+        0,
+        {
+            "run": run_id,
+            "scanned_at": scanned_at,
+            "duration_seconds": duration_seconds,
+            "issues": issues,
+        },
+    )
+    (directory / "index.json").write_text(
+        json.dumps(runs[:PROJECTS_HISTORY_LIMIT], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # Новая проверка возвращает проект в историю, даже если его удаляли.
+    unhide_project(project_key)
+
+    entries = [item for item in read_projects_index() if item.get("project_key") != project_key]
+    entries.insert(0, entry)
+    PROJECTS_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROJECTS_INDEX_PATH.write_text(
+        json.dumps(entries[:PROJECTS_HISTORY_LIMIT], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return entry
+
+
+def sync_latest_result():
+    """Корневые data/sonar_full_data.json и gigachat_explanations.txt — копия
+    последней проверки. После удаления проекта обновляет их или удаляет."""
+    entries = read_projects_index()
+    directory = None
+    if entries:
+        first = entries[0]
+        name = first.get("directory") or safe_dir_name(first.get("project_key") or "")
+        directory = PROJECTS_DIR / name
+
+    for filename in (pipeline.SONAR_DATA_PATH.name, pipeline.GIGACHAT_REPORT_PATH.name):
+        target = pipeline.DATA_DIR / filename
+        source = (directory / filename) if directory is not None else None
+        if source is not None and source.is_file():
+            shutil.copy2(source, target)
+        elif target.is_file():
+            target.unlink()
+
+
+def project_prefix():
+    base = pipeline.read_setting("PROJECT_KEY", pipeline.DEFAULT_PROJECT_KEY).strip()
+    return base or pipeline.DEFAULT_PROJECT_KEY
+
+
+def repo_url_from_entry(entry, project_key):
+    """Ссылка на репозиторий для повторной проверки (у старых записей её не было)."""
+    url = (entry or {}).get("repo_url")
+    if url:
+        return url
+    repo = (entry or {}).get("repo") or repo_from_project_key(project_key)
+    if repo.startswith(("http://", "https://")):
+        return repo
+    return f"https://github.com/{repo}"
+
+
+def repo_from_project_key(project_key):
+    """TechDebtManager-owner-repo -> owner/repo (папка проекта в data/projects)."""
+    prefix = f"{project_prefix()}-"
+    rest = project_key[len(prefix):] if project_key.startswith(prefix) else project_key
+    owner, _, repo = rest.partition("-")
+    return f"{owner}/{repo}" if owner and repo else rest
+
+
+def workspace_dir_for_project(entry, project_key):
+    """Папка скачанного кода проекта: workspace/<repo> (как её создаёт clone_repository)."""
+    repo = (entry or {}).get("repo") or repo_from_project_key(project_key)
+    name = repo.rstrip("/").split("/")[-1]
+    if not name or name in ("", ".", ".."):
+        return None
+    directory = (pipeline.WORKSPACE_DIR / name).resolve()
+    if directory.parent != pipeline.WORKSPACE_DIR.resolve():
+        return None
+    return directory
+
+
+def sonar_components():
+    """Все проекты, которые уже есть в SonarQube. Без доступного SonarQube — пусто."""
+    sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
+    sonar_token = pipeline.read_setting("SONAR_TOKEN")
+    if not sonar_token:
+        return []
+    try:
+        data = pipeline.sonar_get("/api/projects/search", sonar_url, sonar_token, {"ps": 500})
+    except pipeline.PipelineError:
+        return []
+    return data.get("components") or []
+
+
+def build_projects_list():
+    """История проверок: сохранённые отчёты (data/projects) + все проекты из SonarQube."""
+    saved = {
+        item.get("project_key"): item
+        for item in read_projects_index()
+        if item.get("project_key")
+    }
+    prefix = f"{project_prefix()}-"
+    hidden = set(read_hidden_projects())
+    items = []
+    seen = set()
+
+    for component in sonar_components():
+        key = component.get("key")
+        if not key or not key.startswith(prefix) or key in hidden:
+            continue
+        seen.add(key)
+        entry = saved.get(key) or {}
+        directory = entry.get("directory") or safe_dir_name(key)
+        items.append(
+            {
+                "project_key": key,
+                "directory": directory,
+                "repo": entry.get("repo") or repo_from_project_key(key),
+                "repo_url": repo_url_from_entry(entry, key),
+                "scanned_at": entry.get("scanned_at") or component.get("lastAnalysisDate"),
+                "run": entry.get("run"),
+                "duration_seconds": entry.get("duration_seconds"),
+                "issues": entry.get("issues"),
+                "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
+                "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
+            }
+        )
+
+    for key, entry in saved.items():
+        if key in seen or key in hidden:
+            continue
+        directory = entry.get("directory") or safe_dir_name(key)
+        items.append(
+            {
+                "project_key": key,
+                "directory": directory,
+                "repo": entry.get("repo") or repo_from_project_key(key),
+                "repo_url": repo_url_from_entry(entry, key),
+                "scanned_at": entry.get("scanned_at"),
+                "run": entry.get("run"),
+                "duration_seconds": entry.get("duration_seconds"),
+                "issues": entry.get("issues"),
+                "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
+                "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
+            }
+        )
+
+    items.sort(key=lambda item: item.get("scanned_at") or "", reverse=True)
+    return items
+
+
+def run_job(job_id, repo_url, branch, git_token, project_key=None):
     global _active_job_id
+    started = time.monotonic()
     try:
         _host, owner, repo = pipeline.parse_repo_url(repo_url)
 
@@ -76,13 +366,23 @@ def run_job(job_id, repo_url, branch, git_token):
                 "Не задан GIGACHAT_CREDENTIALS. Добавьте ключ GigaChat в .env и перезапустите API."
             )
 
-        update_job(job_id, stage="scanning", message="Жду SonarQube и запускаю sonar-scanner")
+        profile = pipeline.detect_project_profile(destination)
+        update_job(
+            job_id,
+            stage="scanning",
+            message=(
+                f"Тип проекта: {pipeline.profile_summary(profile)}. "
+                "Жду SonarQube и запускаю sonar-scanner"
+            ),
+        )
         if not pipeline.wait_for_sonarqube(sonar_url, timeout=600):
             raise pipeline.PipelineError(
                 f"SonarQube недоступен по адресу {sonar_url}. Проверьте сервис sonarqube."
             )
 
-        project_key = project_key_for(owner, repo)
+        # При повторной проверке сохраняем ключ из истории, чтобы новый прогон попал
+        # в ту же папку data/projects/<проект>/runs/.
+        project_key = safe_dir_name(project_key) if project_key else project_key_for(owner, repo)
         task_id = pipeline.run_sonar_scanner(destination, project_key, sonar_url, sonar_token)
         pipeline.wait_for_computation(
             project_key, sonar_url, sonar_token, timeout=600, task_id=task_id
@@ -103,6 +403,15 @@ def run_job(job_id, repo_url, branch, git_token):
                 "SonarQube не нашёл проблем в проекте.\n", encoding="utf-8"
             )
 
+        duration_seconds = int(round(time.monotonic() - started))
+        entry = save_project_result(
+            project_key=project_key,
+            repo=f"{owner}/{repo}",
+            duration_seconds=duration_seconds,
+            issues=len(issues),
+            repo_url=repo_url,
+        )
+
         update_job(
             job_id,
             status="done",
@@ -112,7 +421,11 @@ def run_job(job_id, repo_url, branch, git_token):
             result={
                 "repo": f"{owner}/{repo}",
                 "project_key": project_key,
+                "directory": entry["directory"],
                 "issues": len(issues),
+                "duration_seconds": duration_seconds,
+                "scanned_at": entry["scanned_at"],
+                "profile": pipeline.profile_summary(profile),
             },
         )
     except pipeline.PipelineError as exc:
@@ -130,13 +443,156 @@ def run_job(job_id, repo_url, branch, git_token):
             _active_job_id = None
 
 
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=200)
+
+
+def current_user(request: Request):
+    user = auth.session_user(request.cookies.get(auth.COOKIE_NAME))
+    if user is None:
+        raise HTTPException(status_code=401, detail="Требуется вход в систему")
+    return user
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
 
 
+@app.post("/api/auth/login")
+def login(payload: LoginRequest, response: Response):
+    user = auth.authenticate(payload.username.strip(), payload.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+
+    token = auth.create_session(user["id"])
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        token,
+        max_age=auth.SESSION_TTL_HOURS * 3600,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"username": user["username"]}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    auth.delete_session(request.cookies.get(auth.COOKIE_NAME))
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def me(user=Depends(current_user)):
+    return user
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=6, max_length=200)
+
+
+@app.post("/api/auth/password")
+def change_password(
+    payload: PasswordChangeRequest, request: Request, user=Depends(current_user)
+):
+    """Смена пароля текущего пользователя; текущая сессия сохраняется."""
+    if payload.current_password == payload.new_password:
+        raise HTTPException(status_code=400, detail="Новый пароль совпадает с текущим")
+
+    changed = auth.change_password(
+        user["id"],
+        payload.current_password,
+        payload.new_password,
+        keep_token=request.cookies.get(auth.COOKIE_NAME),
+    )
+    if not changed:
+        raise HTTPException(status_code=400, detail="Текущий пароль указан неверно")
+
+    return {"status": "ok"}
+
+
+@app.get("/api/projects")
+def list_projects(_user=Depends(current_user)):
+    """Все ранее проверенные проекты, а не только последний."""
+    return build_projects_list()
+
+
+@app.delete("/api/projects/{project_key}")
+def delete_project(project_key: str, _user=Depends(current_user)):
+    """Удаляет проект из истории проверок вместе с сохранёнными отчётами."""
+    prefix = f"{project_prefix()}-"
+    if not project_key.startswith(prefix) or "/" in project_key or "\\" in project_key:
+        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+
+    with _lock:
+        entries = read_projects_index()
+        entry = next((item for item in entries if item.get("project_key") == project_key), None)
+        directory_name = (entry or {}).get("directory") or safe_dir_name(project_key)
+        directory = (PROJECTS_DIR / directory_name).resolve()
+
+        # Ничего не удаляем за пределами data/projects.
+        if directory.parent != PROJECTS_DIR.resolve() or directory_name in ("", ".", ".."):
+            raise HTTPException(status_code=400, detail="Некорректная папка проекта")
+
+        if entry is None and not directory.is_dir():
+            raise HTTPException(status_code=404, detail="Проект не найден в истории")
+
+        if directory.is_dir():
+            shutil.rmtree(directory)
+
+        # Скачанный код проекта тоже больше не нужен.
+        workspace_dir = workspace_dir_for_project(entry, project_key)
+        if workspace_dir is not None and workspace_dir.is_dir():
+            shutil.rmtree(workspace_dir)
+
+        if entry is not None:
+            PROJECTS_INDEX_PATH.write_text(
+                json.dumps(
+                    [item for item in entries if item.get("project_key") != project_key],
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        hide_project(project_key)
+
+        # Убираем последнюю проверку из корня data/, иначе дашборд продолжает
+        # показывать удалённый проект, когда история пуста.
+        sync_latest_result()
+
+    return {"status": "deleted", "project_key": project_key}
+
+
+@app.post("/api/projects/{project_key}/data")
+def prepare_project_data(project_key: str, _user=Depends(current_user)):
+    """Догружает данные SonarQube для проекта, у которого нет сохранённого отчёта."""
+    directory = PROJECTS_DIR / safe_dir_name(project_key)
+    sonar_file = directory / "sonar_full_data.json"
+
+    if not sonar_file.is_file():
+        sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
+        sonar_token = pipeline.read_setting("SONAR_TOKEN")
+        if not sonar_token:
+            raise HTTPException(status_code=503, detail="Не задан SONAR_TOKEN в .env")
+        try:
+            pipeline.collect_sonar_data(project_key, sonar_url, sonar_token, output_path=sonar_file)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "project_key": project_key,
+        "directory": directory.name,
+        "has_report": (directory / "gigachat_explanations.txt").is_file(),
+    }
+
+
 @app.post("/api/check")
-def start_check(request: CheckRequest):
+def start_check(request: CheckRequest, _user=Depends(current_user)):
     global _active_job_id
     repo_url = request.repo_url.strip()
 
@@ -144,6 +600,14 @@ def start_check(request: CheckRequest):
         pipeline.parse_repo_url(repo_url)
     except pipeline.PipelineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    project_key = (request.project_key or "").strip() or None
+    if project_key:
+        prefix = f"{project_prefix()}-"
+        if not project_key.startswith(prefix) or safe_dir_name(project_key) != project_key:
+            raise HTTPException(
+                status_code=400, detail="Неизвестный проект истории: неверный project_key"
+            )
 
     with _lock:
         if _active_job_id and _jobs.get(_active_job_id, {}).get("status") in ("queued", "running"):
@@ -171,7 +635,7 @@ def start_check(request: CheckRequest):
 
     thread = threading.Thread(
         target=run_job,
-        args=(job_id, repo_url, branch, git_token),
+        args=(job_id, repo_url, branch, git_token, project_key),
         daemon=True,
     )
     thread.start()
@@ -181,7 +645,7 @@ def start_check(request: CheckRequest):
 
 
 @app.get("/api/check/{job_id}")
-def check_status(job_id: str):
+def check_status(job_id: str, _user=Depends(current_user)):
     with _lock:
         job = _jobs.get(job_id)
         if job is None:

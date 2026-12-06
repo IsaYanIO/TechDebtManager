@@ -407,15 +407,23 @@ def wait_for_sonarqube(sonar_url, timeout=DEFAULT_TIMEOUT):
 
 
 def read_ce_task_id(source):
-    """Возвращает ceTaskId из отчёта sonar-scanner, если он есть."""
-    report = Path(source) / ".scannerwork" / "report-task.txt"
+    """Возвращает ceTaskId из отчёта sonar-scanner или Scanner for MSBuild."""
+    source = Path(source)
+    reports = [source / ".scannerwork" / "report-task.txt"]
     try:
-        for line in report.read_text(encoding="utf-8").splitlines():
-            key, separator, value = line.partition("=")
-            if separator and key.strip() == "ceTaskId" and value.strip():
-                return value.strip()
+        # Scanner for MSBuild кладёт отчёт в .sonarqube/out/...
+        reports.extend((source / ".sonarqube").rglob("report-task.txt"))
     except OSError:
         pass
+
+    for report in reports:
+        try:
+            for line in report.read_text(encoding="utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "ceTaskId" and value.strip():
+                    return value.strip()
+        except OSError:
+            continue
     return None
 
 
@@ -517,7 +525,153 @@ def start_sonarqube(compose_file=SONAR_COMPOSE_FILE):
         raise PipelineError("docker compose up завершился с ошибкой — смотрите вывод выше.")
 
 
-SKIP_SCAN_DIRS = {".git", ".idea", "node_modules", "dist", "build", "target", ".gradle", ".venv", "venv"}
+SKIP_SCAN_DIRS = {
+    ".git", ".idea", "node_modules", "dist", "build", "target", ".gradle", ".venv",
+    "venv", "bin", "obj", "vendor", "Pods", ".dart_tool", "coverage", ".next",
+    ".nuxt", "out", ".tox", "__pycache__",
+}
+
+# Расширения исходников -> язык в терминах SonarQube.
+LANGUAGE_BY_SUFFIX = {
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".kts": "Kotlin",
+    ".cs": "C#",
+    ".vb": "VB.NET",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".html": "HTML",
+    ".htm": "HTML",
+    ".cshtml": "HTML",
+    ".razor": "HTML",
+    ".css": "CSS",
+    ".scss": "CSS",
+    ".less": "CSS",
+    ".py": "Python",
+    ".php": "PHP",
+    ".go": "Go",
+    ".rb": "Ruby",
+    ".scala": "Scala",
+    ".groovy": "Groovy",
+    ".sql": "SQL",
+    ".xml": "XML",
+    ".swift": "Swift",
+    ".dart": "Dart",
+    ".c": "C/C++",
+    ".cc": "C/C++",
+    ".cpp": "C/C++",
+    ".h": "C/C++",
+    ".hpp": "C/C++",
+    ".rs": "Rust",
+    ".m": "Objective-C",
+    ".mm": "Objective-C",
+}
+
+# Языки, которые разбирает открытая SonarQube Community Edition (то, что у нас запущено).
+COMMUNITY_LANGUAGES = {
+    "Java", "Kotlin", "C#", "VB.NET", "JavaScript", "TypeScript", "Vue", "Svelte",
+    "HTML", "CSS", "Python", "PHP", "Go", "Ruby", "Scala", "Groovy", "XML", "SQL",
+}
+
+SCAN_EXCLUSIONS = [
+    "**/.git/**", "**/node_modules/**", "**/dist/**", "**/build/**", "**/bin/**",
+    "**/obj/**", "**/target/**", "**/.gradle/**", "**/.venv/**", "**/venv/**",
+    "**/vendor/**", "**/Pods/**", "**/.dart_tool/**", "**/coverage/**", "**/out/**",
+    "**/*.min.js", "**/*.min.css", "**/*.designer.cs", "**/package-lock.json",
+    "**/yarn.lock", "**/pnpm-lock.yaml",
+]
+
+DOTNET_SUFFIXES = {".sln", ".csproj", ".vbproj", ".fsproj"}
+
+
+def iter_source_files(source, limit=20000):
+    """Файлы проекта без служебных каталогов (node_modules, bin, build и т.п.)."""
+    source = Path(source)
+    seen = 0
+    for root, dirnames, filenames in os.walk(source):
+        dirnames[:] = [name for name in dirnames if name not in SKIP_SCAN_DIRS]
+        for name in filenames:
+            yield Path(root) / name
+            seen += 1
+            if seen >= limit:
+                return
+
+
+def detect_project_profile(source):
+    """Определяет стек проекта: языки, тип (сайт, мобильное, десктоп, бэкенд)."""
+    counts = {}
+    markers = set()
+
+    for path in iter_source_files(source):
+        suffix = path.suffix.lower()
+        if suffix in DOTNET_SUFFIXES:
+            markers.add(suffix)
+        if path.name in {
+            "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
+            "settings.gradle", "settings.gradle.kts", "AndroidManifest.xml",
+            "pubspec.yaml", "Package.swift", "go.mod", "Gemfile",
+            "composer.json", "requirements.txt", "pyproject.toml", "CMakeLists.txt",
+        }:
+            markers.add(path.name)
+        language = LANGUAGE_BY_SUFFIX.get(suffix)
+        if language:
+            counts[language] = counts.get(language, 0) + 1
+
+    languages = sorted(counts, key=lambda item: counts[item], reverse=True)
+    language_set = set(languages)
+    kinds = []
+
+    if "AndroidManifest.xml" in markers:
+        kinds.append("мобильное (Android)")
+    if "pubspec.yaml" in markers:
+        kinds.append("мобильное (Flutter)")
+    if language_set & {"Swift", "Objective-C"} or "Package.swift" in markers:
+        kinds.append("мобильное/десктоп (Apple)")
+    if markers & DOTNET_SUFFIXES:
+        kinds.append("десктоп/сервер (.NET)")
+    if language_set & {"JavaScript", "TypeScript", "Vue", "Svelte"} or (
+        "HTML" in language_set and "package.json" in markers
+    ):
+        kinds.append("сайт (веб)")
+    if language_set & {"Python", "PHP", "Go", "Ruby"} or markers & {
+        "go.mod", "Gemfile", "composer.json", "requirements.txt", "pyproject.toml"
+    }:
+        kinds.append("серверное приложение")
+    if language_set & {"Java", "Kotlin"} and "мобильное (Android)" not in kinds:
+        kinds.append("JVM (сервер/десктоп)")
+    if "C/C++" in language_set:
+        kinds.append("десктоп/системное (C/C++)")
+
+    return {
+        "languages": counts,
+        "kinds": kinds,
+        "supported": [language for language in languages if language in COMMUNITY_LANGUAGES],
+        "unsupported": [
+            language for language in languages if language not in COMMUNITY_LANGUAGES
+        ],
+        "dotnet": bool(markers & DOTNET_SUFFIXES),
+        "java_like": bool(language_set & {"Java", "Kotlin"}),
+    }
+
+
+def profile_summary(profile):
+    """Короткое описание проекта для логов и прогресса проверки."""
+    kinds = " + ".join(profile["kinds"]) or "тип не определён"
+    supported = ", ".join(profile["supported"][:8]) or "нет поддерживаемых языков"
+    summary = f"{kinds}; SonarQube проверит: {supported}"
+
+    if profile["unsupported"]:
+        summary += (
+            "; не поддерживается в Community Edition: "
+            + ", ".join(profile["unsupported"])
+        )
+    return summary
 
 
 def has_java_sources(source):
@@ -537,29 +691,112 @@ def scanner_error_details(log_text):
     return " | ".join(tail)[:600]
 
 
-def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
-    """Запускает локальный sonar-scanner, а при его отсутствии — контейнер."""
-    source = Path(source).resolve()
-    parameters = [
-        f"-Dsonar.host.url={sonar_url}",
-        f"-Dsonar.token={sonar_token}",
-        f"-Dsonar.projectKey={project_key}",
-        f"-Dsonar.projectName={project_key}",
-        "-Dsonar.sources=.",
-        "-Dsonar.sourceEncoding=UTF-8",
-        "-Dsonar.scm.disabled=true",
-        "-Dsonar.exclusions=**/.git/**,**/node_modules/**,**/dist/**,**/.venv/**",
+def find_dotnet_target(source):
+    """Решение/проект .NET для сборки перед анализом C# и VB.NET."""
+    source = Path(source)
+    targets = [
+        path
+        for path in source.rglob("*")
+        if path.suffix.lower() in DOTNET_SUFFIXES
+        and SKIP_SCAN_DIRS.isdisjoint(path.relative_to(source).parts[:-1])
+    ]
+    return min(targets, key=lambda path: len(path.parts)) if targets else None
+
+
+def run_dotnet_scanner(source, project_key, sonar_url, sonar_token, exclusions, output):
+    """Сборка .NET и анализ C#/VB через Scanner for MSBuild.
+
+    Без сборки Roslyn-анализатор вообще не запускается, поэтому для десктопных и
+    серверных .NET-проектов сканер для MSBuild — единственный рабочий путь.
+    """
+    target = find_dotnet_target(source)
+    if target is None:
+        return None
+
+    source = Path(source)
+    log(f"🧪 .NET-проект: {target.relative_to(source)} — сборка и анализ через Scanner for MSBuild")
+    common = [
+        f"/k:{project_key}",
+        f"/n:{project_key}",
+        f"/d:sonar.host.url={sonar_url}",
+        f"/d:sonar.token={sonar_token}",
+        "/d:sonar.scm.disabled=true",
+        # Предупреждения компилятора (CS8618, CA1822 и т.п.) — не технический долг:
+        # в дашборд должны попадать правила SonarQube, а не сообщения Roslyn.
+        "/d:sonar.cs.roslyn.ignoreIssues=true",
+        f"/d:sonar.exclusions={exclusions}",
+    ]
+    commands = [
+        ["dotnet", "sonarscanner", "begin", *common],
+        ["dotnet", "build", str(target), "--nologo"],
+        ["dotnet", "sonarscanner", "end", f"/d:sonar.token={sonar_token}"],
     ]
 
-    if has_java_sources(source):
-        # Без собранных классов Java-анализатор падает с AnalysisException
-        # ("please provide compiled classes with sonar.java.binaries"). Собирать
-        # Android/Gradle/Maven проект внутри контейнера нельзя, поэтому отключаем
-        # проверку classpath: правила, которым нужен байткод, будут недоступны.
-        parameters.append("-Dsonar.java.binaries=.")
-        log("ℹ️ Найдены .java файлы без собранных классов — анализ Java без classpath")
+    result = None
+    for command in commands:
+        log("   " + " ".join(command))
+        result = subprocess.run(
+            command,
+            cwd=str(source),
+            check=False,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if result.returncode != 0:
+            log("⚠️  Сборка .NET не удалась — C#/VB останутся без анализа, продолжаю остальные файлы")
+            return result
+    return result
+
+
+def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
+    """Анализирует проект: .NET — через Scanner for MSBuild, остальное — sonar-scanner."""
+    source = Path(source).resolve()
+    # Хвосты прерванного скана (.scannerwork/.sonartmp) ломают следующий запуск.
+    shutil.rmtree(source / ".scannerwork", ignore_errors=True)
+    profile = detect_project_profile(source)
+    log(f"🧩 Тип проекта: {profile_summary(profile)}")
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
+        exclusions = list(SCAN_EXCLUSIONS)
+
+        if profile["dotnet"] and shutil.which("dotnet") and shutil.which("sonar-scanner"):
+            dotnet_result = run_dotnet_scanner(
+                source, project_key, sonar_url, sonar_token, ",".join(exclusions), output
+            )
+            if dotnet_result is not None and dotnet_result.returncode == 0:
+                # Scanner for MSBuild сам запускает полный анализ (C#/VB + веб).
+                # Второй проход обычного сканера исключил бы .cs из проекта и
+                # закрыл бы уже найденные проблемы C#.
+                log("✅ .NET-анализ завершён — C#/VB и остальные файлы проверены")
+                output.seek(0)
+                sys.stdout.write(output.read())
+                sys.stdout.flush()
+
+                task_id = read_ce_task_id(source)
+                if task_id:
+                    log(f"   Задача SonarQube: {task_id}")
+                return task_id
+
+        parameters = [
+            f"-Dsonar.host.url={sonar_url}",
+            f"-Dsonar.token={sonar_token}",
+            f"-Dsonar.projectKey={project_key}",
+            f"-Dsonar.projectName={project_key}",
+            "-Dsonar.sources=.",
+            "-Dsonar.sourceEncoding=UTF-8",
+            "-Dsonar.scm.disabled=true",
+            f"-Dsonar.exclusions={','.join(exclusions)}",
+        ]
+
+        if profile["java_like"]:
+            # Без собранных классов Java-анализатор падает с AnalysisException
+            # ("please provide compiled classes with sonar.java.binaries"). Собирать
+            # Android/Gradle/Maven проект внутри контейнера нельзя, поэтому отключаем
+            # проверку classpath: правила, которым нужен байткод, будут недоступны.
+            parameters.append("-Dsonar.java.binaries=.")
+            log("ℹ️ Java/Kotlin без собранных классов — анализ по исходникам")
+
         scanner = shutil.which("sonar-scanner")
         if scanner:
             log("🧪 Запуск sonar-scanner...")
@@ -722,6 +959,48 @@ def build_analysis_prompt(data):
 Значения ТИП, файл и строку бери ровно такими, как в списке проблем."""
 
 
+def ask_gigachat(prompt, credentials, model, attempts=3):
+    """Запрос к GigaChat с длинным таймаутом и повторами.
+
+    SDK по умолчанию ждёт ответ 30 секунд, а разбор большого отчёта GigaChat
+    генерирует дольше — httpx падал с "The read operation timed out".
+    Таймаут настраивается через GIGACHAT_TIMEOUT (в секундах).
+    """
+    from gigachat import GigaChat
+    from gigachat.models import Chat, Messages, MessagesRole
+
+    timeout = float(read_setting("GIGACHAT_TIMEOUT", "300") or 300)
+    last_error = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            with GigaChat(
+                credentials=credentials,
+                model=model,
+                verify_ssl_certs=False,
+                timeout=timeout,
+                max_retries=1,
+            ) as client:
+                chat = Chat(
+                    model=model,
+                    messages=[Messages(role=MessagesRole.USER, content=prompt)],
+                )
+                return client.chat(chat).choices[0].message.content
+        except Exception as exc:  # сеть, таймауты, авторизация, лимиты GigaChat
+            last_error = exc
+            if attempt < attempts:
+                pause = 5 * attempt
+                log(
+                    f"⚠️  GigaChat не ответил (попытка {attempt} из {attempts}): {exc}. "
+                    f"Повтор через {pause} с"
+                )
+                time.sleep(pause)
+
+    raise PipelineError(
+        f"GigaChat не ответил за {int(timeout)} с (попыток: {attempts}): {last_error}"
+    )
+
+
 def explain_and_rank_with_gigachat(
     sonar_data_path=SONAR_DATA_PATH,
     output_path=GIGACHAT_REPORT_PATH,
@@ -738,23 +1017,14 @@ def explain_and_rank_with_gigachat(
         )
 
     try:
-        from gigachat import GigaChat
-        from gigachat.models import Chat, Messages, MessagesRole
+        import gigachat  # noqa: F401  — проверяем установку до запроса
     except ImportError as exc:
         raise PipelineError(
             "Не установлена библиотека gigachat. Выполните: pip install -r requirements.txt"
         ) from exc
 
     log(f"🤖 Отправка {min(len(data.get('issues') or []), MAX_ISSUES)} проблем в GigaChat ({model})...")
-    try:
-        with GigaChat(credentials=credentials, model=model, verify_ssl_certs=False) as client:
-            chat = Chat(
-                model=model,
-                messages=[Messages(role=MessagesRole.USER, content=prompt)],
-            )
-            result = client.chat(chat).choices[0].message.content
-    except Exception as exc:  # сеть, авторизация, лимиты GigaChat
-        raise PipelineError(f"GigaChat вернул ошибку: {exc}") from exc
+    result = ask_gigachat(prompt, credentials, model)
 
     if not result:
         raise PipelineError("GigaChat вернул пустой ответ.")

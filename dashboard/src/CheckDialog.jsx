@@ -44,6 +44,16 @@ async function loadLatestSummary() {
   };
 }
 
+function formatDuration(rawSeconds) {
+  const total = Math.round(Number(rawSeconds));
+  if (!Number.isFinite(total) || total <= 0) return '—';
+  if (total < 60) return `${total} с`;
+
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return seconds ? `${minutes} мин ${seconds} с` : `${minutes} мин`;
+}
+
 function stepIndex(job) {
   if (!job) return -1;
   if (job.stage === 'cloning') return 0;
@@ -57,7 +67,13 @@ function typeClass(type) {
   return `type-${type.toLowerCase().replace(/[^a-z]+/g, '-')}`;
 }
 
-export default function CheckDialog({ open, onClose, onFinished }) {
+export default function CheckDialog({
+  open,
+  onClose,
+  onFinished,
+  initialRepo = '',
+  projectKey = null,
+}) {
   const [repoUrl, setRepoUrl] = useState('');
   const [branch, setBranch] = useState('');
   const [token, setToken] = useState('');
@@ -69,6 +85,20 @@ export default function CheckDialog({ open, onClose, onFinished }) {
 
   const running = job?.status === 'queued' || job?.status === 'running';
   const jobId = job?.job_id;
+
+  // Открытие диалога всегда начинается с чистой формы: для обычной проверки —
+  // пустой, для повторной — с подставленной ссылкой на репозиторий из истории.
+  useEffect(() => {
+    if (!open) return;
+
+    setRepoUrl(initialRepo || '');
+    setBranch('');
+    setToken('');
+    setJob(null);
+    setSummary(null);
+    setError('');
+    setElapsed(0);
+  }, [open, initialRepo]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -158,6 +188,7 @@ export default function CheckDialog({ open, onClose, onFinished }) {
           repo_url: url,
           branch: branch.trim() || null,
           git_token: token.trim() || null,
+          project_key: projectKey,
         }),
       });
       setJob(created);
@@ -210,7 +241,9 @@ export default function CheckDialog({ open, onClose, onFinished }) {
       <section className="check-dialog" role="dialog" aria-modal="true" aria-labelledby="check-title">
         <header className="check-head">
           <div>
-            <p className="check-eyebrow">Новая проверка</p>
+            <p className="check-eyebrow">
+              {projectKey ? 'Повторная проверка' : 'Новая проверка'}
+            </p>
             <h2 id="check-title">Репозиторий под контролем</h2>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть">
@@ -258,8 +291,9 @@ export default function CheckDialog({ open, onClose, onFinished }) {
             </button>
 
             <p className="check-hint">
-              Код скачается в workspace/, SonarQube проверит качество, GigaChat объяснит
-              и расставит проблемы по важности.
+              {projectKey
+                ? 'Код репозитория скачается заново, а новый результат добавится в историю этого проекта — предыдущие проверки сохранятся.'
+                : 'Код скачается в workspace/, SonarQube проверит качество, GigaChat объяснит и расставит проблемы по важности.'}
             </p>
 
             {error && <p className="check-error">{error}</p>}
@@ -328,6 +362,10 @@ export default function CheckDialog({ open, onClose, onFinished }) {
               <div className="result-card">
                 <p>Покрытие</p>
                 <p>{metrics.coverage ?? '0'}%</p>
+              </div>
+              <div className="result-card">
+                <p>Время проверки</p>
+                <p>{formatDuration(job?.result?.duration_seconds)}</p>
               </div>
             </div>
 
