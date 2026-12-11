@@ -71,6 +71,11 @@ PROJECTS_INDEX_PATH = PROJECTS_DIR / "index.json"
 # в списке нельзя. Запись живёт только до успешного удаления из SonarQube.
 PROJECTS_HIDDEN_PATH = PROJECTS_DIR / "hidden.json"
 PROJECTS_HISTORY_LIMIT = 50
+# Ключ проекта вместе с веткой должен оставаться читаемым; длиннее — убираем
+# префикс TechDebtManager из начала названия.
+PROJECT_KEY_MAX = 100
+# Ветка в ключе проекта: <проект>-<владелец>-<репозиторий>--<ветка>.
+BRANCH_SEPARATOR = "--"
 
 
 class CheckRequest(BaseModel):
@@ -91,10 +96,41 @@ def update_job(job_id, **fields):
             _jobs[job_id].update(fields)
 
 
-def project_key_for(owner, repo):
-    base = pipeline.read_setting("PROJECT_KEY", pipeline.DEFAULT_PROJECT_KEY)
-    slug = re.sub(r"[^A-Za-z0-9_.:-]+", "-", f"{base}-{owner}-{repo}").strip("-")
-    return slug[:120] or pipeline.DEFAULT_PROJECT_KEY
+def sanitize_project_key(*parts):
+    joined = "-".join(str(part).strip() for part in parts if part and str(part).strip())
+    return re.sub(r"[^A-Za-z0-9_.:-]+", "-", joined).strip("-.")
+
+
+def project_key_for(owner, repo, branch=None):
+    """Ключ проекта SonarQube с названием ветки.
+
+    Без ветки в ключе проверка другой ветки перезаписывала бы проект
+    в SonarQube. Слишком длинное имя теряет префикс TechDebtManager.
+    """
+    base = (pipeline.read_setting("PROJECT_KEY", pipeline.DEFAULT_PROJECT_KEY) or "").strip()
+    base = base or pipeline.DEFAULT_PROJECT_KEY
+    branch_part = sanitize_project_key(branch) if branch else ""
+
+    def build(prefix):
+        name = sanitize_project_key(prefix, owner, repo) if prefix else sanitize_project_key(owner, repo)
+        return f"{name}{BRANCH_SEPARATOR}{branch_part}" if branch_part else name
+
+    key = build(base)
+    if len(key) > PROJECT_KEY_MAX:
+        key = build(None)
+    if len(key) > PROJECT_KEY_MAX:
+        key = key[:PROJECT_KEY_MAX].strip("-.")
+    return key or pipeline.DEFAULT_PROJECT_KEY
+
+
+def is_known_project_key(project_key):
+    """Наш ли это ключ проекта: префикс + владелец + репозиторий (+ ветка)."""
+    if not project_key or safe_dir_name(project_key) != project_key:
+        return False
+    if project_key.startswith(f"{project_prefix()}-"):
+        return True
+    # Длинные имена теряют префикс, поэтому узнаём их по виду ключа.
+    return project_key.count("-") >= 2
 
 
 def safe_dir_name(project_key):
@@ -157,7 +193,7 @@ def new_run_id(directory):
     return run_id
 
 
-def save_project_result(project_key, repo, duration_seconds, issues, repo_url=None):
+def save_project_result(project_key, repo, duration_seconds, issues, repo_url=None, branch=None):
     """Сохраняет проверку в data/projects/<проект>/runs/<время> и обновляет индексы."""
     directory = PROJECTS_DIR / safe_dir_name(project_key)
     directory.mkdir(parents=True, exist_ok=True)
@@ -180,6 +216,7 @@ def save_project_result(project_key, repo, duration_seconds, issues, repo_url=No
         "run": run_id,
         "repo": repo,
         "repo_url": repo_url or f"https://github.com/{repo}",
+        "branch": branch,
         "scanned_at": scanned_at,
         "duration_seconds": duration_seconds,
         "issues": issues,
@@ -249,9 +286,11 @@ def repo_url_from_entry(entry, project_key):
 
 
 def repo_from_project_key(project_key):
-    """TechDebtManager-owner-repo -> owner/repo (папка проекта в data/projects)."""
+    """TechDebtManager-owner-repo--ветка -> owner/repo (папка проекта)."""
+    rest = project_key.split(BRANCH_SEPARATOR, 1)[0]
     prefix = f"{project_prefix()}-"
-    rest = project_key[len(prefix):] if project_key.startswith(prefix) else project_key
+    if rest.startswith(prefix):
+        rest = rest[len(prefix):]
     owner, _, repo = rest.partition("-")
     return f"{owner}/{repo}" if owner and repo else rest
 
@@ -266,6 +305,14 @@ def workspace_dir_for_project(entry, project_key):
     if directory.parent != pipeline.WORKSPACE_DIR.resolve():
         return None
     return directory
+
+
+def workspace_branch(entry, project_key):
+    """Ветка из скачанного кода проекта, если она не сохранена в истории."""
+    directory = workspace_dir_for_project(entry, project_key)
+    if directory is None or not (directory / ".git").exists():
+        return None
+    return pipeline.git_branch_name(directory)
 
 
 def delete_sonar_project(project_key):
@@ -354,6 +401,7 @@ def build_projects_list():
                 "directory": directory,
                 "repo": entry.get("repo") or repo_from_project_key(key),
                 "repo_url": repo_url_from_entry(entry, key),
+                "branch": entry.get("branch") or workspace_branch(entry, key),
                 "scanned_at": entry.get("scanned_at") or component.get("lastAnalysisDate"),
                 "run": entry.get("run"),
                 "duration_seconds": entry.get("duration_seconds"),
@@ -373,6 +421,7 @@ def build_projects_list():
                 "directory": directory,
                 "repo": entry.get("repo") or repo_from_project_key(key),
                 "repo_url": repo_url_from_entry(entry, key),
+                "branch": entry.get("branch") or workspace_branch(entry, key),
                 "scanned_at": entry.get("scanned_at"),
                 "run": entry.get("run"),
                 "duration_seconds": entry.get("duration_seconds"),
@@ -429,16 +478,25 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
                 f"SonarQube недоступен по адресу {sonar_url}. Проверьте сервис sonarqube."
             )
 
-        # При повторной проверке сохраняем ключ из истории, чтобы новый прогон попал
-        # в ту же папку data/projects/<проект>/runs/.
-        project_key = safe_dir_name(project_key) if project_key else project_key_for(owner, repo)
+        # Ключ проекта содержит ветку: проверки разных веток ложатся в разные
+        # проекты SonarQube и в разные папки data/projects/<проект>-<ветка>/.
+        branch_name = pipeline.git_branch_name(destination) or branch
+        project_key = project_key_for(owner, repo, branch_name)
         task_id = pipeline.run_sonar_scanner(destination, project_key, sonar_url, sonar_token)
         pipeline.wait_for_computation(
             project_key, sonar_url, sonar_token, timeout=600, task_id=task_id
         )
 
         update_job(job_id, stage="collecting", message="Собираю метрики и issues")
-        payload = pipeline.collect_sonar_data(project_key, sonar_url, sonar_token)
+        payload = pipeline.collect_sonar_data(
+            project_key,
+            sonar_url,
+            sonar_token,
+            source=destination,
+            repo_url=repo_url,
+            branch=branch,
+            token=git_token or "",
+        )
         issues = payload.get("issues") or []
 
         if issues:
@@ -459,6 +517,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             duration_seconds=duration_seconds,
             issues=len(issues),
             repo_url=repo_url,
+            branch=branch_name,
         )
 
         update_job(
@@ -474,6 +533,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
                 "issues": len(issues),
                 "duration_seconds": duration_seconds,
                 "scanned_at": entry["scanned_at"],
+                "branch": branch_name,
                 "profile": pipeline.profile_summary(profile),
             },
         )
@@ -573,8 +633,7 @@ def list_projects(_user=Depends(current_user)):
 @app.delete("/api/projects/{project_key}")
 def delete_project(project_key: str, _user=Depends(current_user)):
     """Удаляет проект из истории проверок вместе с сохранёнными отчётами."""
-    prefix = f"{project_prefix()}-"
-    if not project_key.startswith(prefix) or "/" in project_key or "\\" in project_key:
+    if "/" in project_key or "\\" in project_key or not is_known_project_key(project_key):
         raise HTTPException(status_code=404, detail="Проект не найден в истории")
 
     with _lock:
@@ -658,12 +717,10 @@ def start_check(request: CheckRequest, _user=Depends(current_user)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     project_key = (request.project_key or "").strip() or None
-    if project_key:
-        prefix = f"{project_prefix()}-"
-        if not project_key.startswith(prefix) or safe_dir_name(project_key) != project_key:
-            raise HTTPException(
-                status_code=400, detail="Неизвестный проект истории: неверный project_key"
-            )
+    if project_key and not is_known_project_key(project_key):
+        raise HTTPException(
+            status_code=400, detail="Неизвестный проект истории: неверный project_key"
+        )
 
     with _lock:
         if _active_job_id and _jobs.get(_active_job_id, {}).get("status") in ("queued", "running"):

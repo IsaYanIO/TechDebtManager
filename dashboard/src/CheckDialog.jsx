@@ -63,6 +63,17 @@ function stepIndex(job) {
   return -1;
 }
 
+// Ветка из ссылки на ветку: .../tree/<ветка> (в GitLab — .../-/tree/<ветка>).
+function branchFromUrl(value) {
+  try {
+    const parts = new URL(value.trim()).pathname.split('/').filter(Boolean);
+    const index = parts.indexOf('tree');
+    return index === -1 ? '' : parts.slice(index + 1).join('/');
+  } catch {
+    return '';
+  }
+}
+
 function typeClass(type) {
   return `type-${type.toLowerCase().replace(/[^a-z]+/g, '-')}`;
 }
@@ -76,6 +87,7 @@ export default function CheckDialog({
 }) {
   const [repoUrl, setRepoUrl] = useState('');
   const [branch, setBranch] = useState('');
+  const [branchTouched, setBranchTouched] = useState(false);
   const [token, setToken] = useState('');
   const [job, setJob] = useState(null);
   const [summary, setSummary] = useState(null);
@@ -93,6 +105,7 @@ export default function CheckDialog({
 
     setRepoUrl(initialRepo || '');
     setBranch('');
+    setBranchTouched(false);
     setToken('');
     setJob(null);
     setSummary(null);
@@ -166,6 +179,9 @@ export default function CheckDialog({
     };
   }, [job?.status, onFinished]);
 
+  // Пока ветку не меняли вручную, в поле показывается ветка из ссылки.
+  const branchValue = branchTouched ? branch : branchFromUrl(repoUrl);
+
   async function handleSubmit(event) {
     event.preventDefault();
     const url = repoUrl.trim();
@@ -186,7 +202,7 @@ export default function CheckDialog({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           repo_url: url,
-          branch: branch.trim() || null,
+          branch: branchValue.trim() || null,
           git_token: token.trim() || null,
           project_key: projectKey,
         }),
@@ -277,9 +293,15 @@ export default function CheckDialog({
                   data-lpignore="true"
                   data-1p-ignore="true"
                   placeholder="main"
-                  value={branch}
-                  onChange={(event) => setBranch(event.target.value)}
+                  value={branchValue}
+                  onChange={(event) => {
+                    setBranch(event.target.value);
+                    setBranchTouched(true);
+                  }}
                 />
+                {!branchTouched && branchValue && (
+                  <span className="check-branch-note">Взято из ссылки — можно изменить</span>
+                )}
               </label>
               <label>
                 Токен GitHub/GitLab (необязательно)

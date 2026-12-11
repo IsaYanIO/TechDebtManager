@@ -30,6 +30,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -111,6 +112,23 @@ def parse_repo_url(repo_url):
     return parsed.netloc.lower(), parts[0], parts[1]
 
 
+def branch_candidates_from_url(repo_url):
+    """Ветка из ссылки на ветку: .../tree/<ветка> (GitHub) или .../-/tree/<ветка>.
+
+    Ветка может содержать «/», а после неё — путь к папке. Поэтому отдаём
+    варианты от самого длинного к самому короткому: рабочий проверит клон.
+    """
+    try:
+        parsed = urlparse(repo_url.strip().rstrip("/"))
+    except ValueError:
+        return []
+    parts = [part for part in parsed.path.split("/") if part]
+    if "tree" not in parts:
+        return []
+    tail = parts[parts.index("tree") + 1 :]
+    return ["/".join(tail[:size]) for size in range(len(tail), 0, -1)]
+
+
 def clone_repository(repo_url, destination=None, token="", branch=None, force=False):
     """Скачивает код репозитория GitHub/GitLab в workspace/<repo> (или в destination)."""
     host, owner, repo = parse_repo_url(repo_url)
@@ -134,10 +152,17 @@ def clone_repository(repo_url, destination=None, token="", branch=None, force=Fa
     dest.mkdir(parents=True, exist_ok=True)
     log(f"📥 Копирование {owner}/{repo} ({host}) -> {dest}")
 
-    if git_clone(host, owner, repo, dest, token, branch):
-        log(f"✅ Репозиторий скачан: {dest}")
-        return dest
+    # Ссылка вида .../tree/<ветка> задаёт ветку, если она не указана явно.
+    candidates = [branch] if branch else branch_candidates_from_url(repo_url)
+    for candidate in candidates:
+        if git_clone(host, owner, repo, dest, token, candidate):
+            log(f"✅ Репозиторий скачан: {dest} (ветка {candidate})")
+            return dest
+        if dest.exists():
+            shutil.rmtree(dest)
+            dest.mkdir(parents=True, exist_ok=True)
 
+    branch = candidates[-1] if candidates else None
     log("⚠️  git clone не удался — скачиваю архив репозитория")
     download_archive(host, owner, repo, branch, token, dest)
     log(f"✅ Архив распакован: {dest}")
@@ -178,6 +203,148 @@ def git_clone(host, owner, repo, dest, token, branch):
         if message:
             log(f"   git: {message[-1]}")
         return False
+
+
+def git_last_commit_seconds(source):
+    """Время последнего коммита из скачанного кода (git log), в секундах."""
+    git = shutil.which("git")
+    if not git or not source:
+        return None
+    try:
+        result = subprocess.run(
+            [git, "-C", str(source), "log", "-1", "--format=%ct"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    value = result.stdout.strip()
+    return int(value) if value.isdigit() else None
+
+
+def git_branch_name(source):
+    """Ветка скачанного кода из git, иначе None."""
+    git = shutil.which("git")
+    if not git or not source:
+        return None
+    try:
+        result = subprocess.run(
+            [git, "-C", str(source), "rev-parse", "--abbrev-ref", "HEAD"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    value = result.stdout.strip()
+    return value if value and value != "HEAD" else None
+
+
+def iso_to_timestamp(value):
+    """Дата ISO 8601 из API GitHub/GitLab в секундах unix."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def api_last_commit_seconds(repo_url, branch=None, token=""):
+    """Время последнего коммита из API GitHub/GitLab (если git недоступен)."""
+    if requests is None:
+        return None
+    try:
+        host, owner, repo = parse_repo_url(repo_url)
+    except PipelineError:
+        return None
+
+    token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+    headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
+
+    if "github" in host:
+        url = f"https://api.github.com/repos/{owner}/{repo}/commits"
+        params = {"per_page": 1}
+        if branch:
+            params["sha"] = branch
+        if token:
+            headers["Authorization"] = f"token {token}"
+    else:
+        project = quote(f"{owner}/{repo}", safe="")
+        url = f"https://{host}/api/v4/projects/{project}/repository/commits"
+        params = {"per_page": 1}
+        if branch:
+            params["ref_name"] = branch
+        if token:
+            headers["PRIVATE-TOKEN"] = token
+
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=30)
+        response.raise_for_status()
+        commits = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+    if not isinstance(commits, list) or not commits:
+        return None
+
+    first = commits[0] or {}
+    commit = first.get("commit") or {}
+    return iso_to_timestamp(
+        (commit.get("committer") or {}).get("date")
+        or (commit.get("author") or {}).get("date")
+        or first.get("committed_date")
+        or first.get("created_at")
+    )
+
+
+def last_commit_seconds(source=None, repo_url="", branch=None, token=""):
+    """Время последнего коммита репозитория: git в скачанном коде, иначе API."""
+    seconds = git_last_commit_seconds(source)
+    if seconds is None and repo_url:
+        seconds = api_last_commit_seconds(repo_url, branch, token)
+    return seconds
+
+
+def apply_last_commit_date(metrics, source=None, repo_url="", branch=None, token=""):
+    """Ставит в метрику last_commit_date дату коммита вместо даты анализа.
+
+    SonarQube запускается с sonar.scm.disabled=true и без истории git кладёт в
+    эту метрику дату анализа. Поэтому дату берём из клона репозитория.
+    """
+    seconds = last_commit_seconds(source, repo_url, branch, token)
+    if seconds is None:
+        return False
+
+    value = str(seconds * 1000)
+    for metric in metrics:
+        if metric.get("key") == "last_commit_date":
+            metric["value"] = value
+            break
+    else:
+        metrics.append(
+            {
+                "key": "last_commit_date",
+                "name": "Date of Last Commit",
+                "description": None,
+                "domain": "SCM",
+                "type": "MILLISEC",
+                "direction": 0,
+                "value": value,
+            }
+        )
+
+    log(
+        "🗓️  Последний коммит репозитория: "
+        + time.strftime("%d.%m.%Y %H:%M", time.localtime(seconds))
+    )
+    return True
 
 
 def download_archive(host, owner, repo, branch, token, dest):
@@ -341,7 +508,16 @@ def get_project_issues(project_key, sonar_url, sonar_token):
     return issues
 
 
-def collect_sonar_data(project_key, sonar_url, sonar_token, output_path=SONAR_DATA_PATH):
+def collect_sonar_data(
+    project_key,
+    sonar_url,
+    sonar_token,
+    output_path=SONAR_DATA_PATH,
+    source=None,
+    repo_url="",
+    branch=None,
+    token="",
+):
     """Собирает все метрики и открытые issues проекта в один JSON-файл."""
     log("🔎 Сбор метрик SonarQube...")
     definitions = get_all_metrics_definitions(sonar_url, sonar_token)
@@ -361,6 +537,9 @@ def collect_sonar_data(project_key, sonar_url, sonar_token, output_path=SONAR_DA
         }
         for definition in definitions
     ]
+
+    # Дату последнего коммита SonarQube не может дать без SCM — берём из репозитория.
+    apply_last_commit_date(metrics, source, repo_url, branch, token)
 
     issues = get_project_issues(project_key, sonar_url, sonar_token)
 
@@ -877,7 +1056,15 @@ def process_with_sonar(args, source):
             args.project_key, sonar_url, args.sonar_token, args.scan_timeout, task_id
         )
 
-    return collect_sonar_data(args.project_key, sonar_url, args.sonar_token)
+    return collect_sonar_data(
+        args.project_key,
+        sonar_url,
+        args.sonar_token,
+        source=source,
+        repo_url=getattr(args, "repo", "") or "",
+        branch=getattr(args, "branch", None),
+        token=getattr(args, "git_token", "") or "",
+    )
 
 
 # ---------------------------------------------------------------------------

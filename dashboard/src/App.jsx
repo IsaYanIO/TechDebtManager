@@ -8,6 +8,35 @@ import './App.css';
 // В Docker файлы отдаёт nginx (alias /srv/data), в dev-режиме — плагин из vite.config.js
 const DATA_BASE = '/data';
 
+// Секция отчёта, которую можно свернуть кнопкой-заголовком.
+function CollapsibleSection({ title, subtitle, actions, children, defaultOpen = true }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <section className={`section${open ? '' : ' section-collapsed'}`}>
+      <div className="section-head">
+        <div>
+          <h2>
+            <button
+              type="button"
+              className="section-toggle"
+              aria-expanded={open}
+              onClick={() => setOpen((value) => !value)}
+            >
+              <span className="section-chevron" aria-hidden="true">
+                ▾
+              </span>
+              {title}
+            </button>
+          </h2>
+          {subtitle && <p className="section-sub">{subtitle}</p>}
+        </div>
+        {actions && <div className="section-actions">{actions}</div>}
+      </div>
+      {open && <div className="section-body">{children}</div>}
+    </section>
+  );
+}
+
 const FILTERS = [
   { id: 'all', label: 'Все' },
   { id: 'critical', label: 'Критично' },
@@ -359,7 +388,9 @@ function App() {
     const project = projects.find((item) => item.directory === activeDirectory) ?? null;
     if (!project || deleting) return;
 
-    const label = project.repo || project.project_key;
+    const label = [project.repo || project.project_key, project.branch]
+      .filter(Boolean)
+      .join(' · ');
     const confirmed = window.confirm(
       `Удалить «${label}»?\n\n` +
         'Проект будет удалён из истории проверок, из SonarQube и вместе со скачанным кодом (workspace/).',
@@ -440,42 +471,23 @@ function App() {
     );
   }
 
-  if (error) {
-    return (
-      <div className="page">
-        <div className="notice">
-          Не удалось загрузить данные пайплайна: {error}
-          <br />
-          Запустите проверку репозитория — результат появится здесь автоматически.
-          <br />
-          <button
-            type="button"
-            className="check-button"
-            onClick={() => openCheck(null)}
-          >
-            <span className="check-button-plus">+</span>
-            Проверить репозиторий
-          </button>
-        </div>
-
-        <CheckDialog
-          open={checkOpen}
-          onClose={closeCheck}
-          onFinished={refreshData}
-        />
-      </div>
-    );
-  }
-
-  // Данных ещё нет, но история есть — это загрузка, а не пустое состояние.
-  if (!data && !historyEmpty) {
-    return (
-      <div className="page">
-        <div className="empty">Загружаю данные пайплайна…</div>
-        <CheckDialog open={checkOpen} onClose={closeCheck} onFinished={refreshData} />
-      </div>
-    );
-  }
+  // Ошибка загрузки или ожидание данных: вместо отчёта — короткое сообщение.
+  // Окно проверки рисуется в том же месте страницы, что и при отчёте: иначе
+  // после загрузки данных оно пересоздаётся и сбрасывает ход проверки.
+  const pageNotice = error ? (
+    <div className="notice">
+      Не удалось загрузить данные пайплайна: {error}
+      <br />
+      Запустите проверку репозитория — результат появится здесь автоматически.
+      <br />
+      <button type="button" className="check-button" onClick={() => openCheck(null)}>
+        <span className="check-button-plus">+</span>
+        Проверить репозиторий
+      </button>
+    </div>
+  ) : !data && !historyEmpty ? (
+    <div className="empty">Загружаю данные пайплайна…</div>
+  ) : null;
 
   const visibleFindings =
     filter === 'all' ? findings : findings.filter((finding) => finding.level === filter);
@@ -484,6 +496,7 @@ function App() {
     projects.find((item) => item.directory === activeDirectory) ?? null;
   const scanDuration = formatDuration(activeProject?.duration_seconds);
   const scannedAt = formatDateTime(activeProject?.scanned_at);
+  const branchName = activeProject?.branch ?? null;
 
   const qualityGate = metricValue(metrics, 'alert_status');
   const lastCommit = formatDate(metricValue(metrics, 'last_commit_date', null));
@@ -499,6 +512,8 @@ function App() {
 
   return (
     <div className="page">
+      {pageNotice || (
+        <>
       <header className="hero">
         <div className="hero-head">
           <div className="hero-top">
@@ -564,7 +579,9 @@ function App() {
                     >
                       {projects.map((item) => (
                         <option key={item.directory} value={item.directory}>
-                          {item.repo} · {formatDateTime(item.scanned_at) ?? 'без даты'}
+                          {[item.repo, item.branch && `ветка ${item.branch}`, formatDateTime(item.scanned_at) ?? 'без даты']
+                            .filter(Boolean)
+                            .join(' · ')}
                         </option>
                       ))}
                     </select>
@@ -576,6 +593,11 @@ function App() {
                     {projects.length === 0 && (
                       <span>
                         project: <b>{sonar?.project_key ?? '—'}</b>
+                      </span>
+                    )}
+                    {branchName && (
+                      <span>
+                        ветка: <b>{branchName}</b>
                       </span>
                     )}
                     <span>
@@ -696,16 +718,10 @@ function App() {
       )}
 
       {!report && sonarIssues.length > 0 && (
-        <section className="section">
-          <div className="section-head">
-            <div>
-              <h2>Проблемы SonarQube</h2>
-              <p className="section-sub">
-                Отчёт GigaChat за эту проверку не сохранился — показаны исходные находки SonarQube
-              </p>
-            </div>
-          </div>
-
+        <CollapsibleSection
+          title="Проблемы SonarQube"
+          subtitle="Отчёт GigaChat за эту проверку не сохранился — показаны исходные находки SonarQube"
+        >
           <div className="findings">
             {sonarIssues.map((issue) => (
               <article className="card no-rank" key={issue.key}>
@@ -728,7 +744,7 @@ function App() {
               </article>
             ))}
           </div>
-        </section>
+        </CollapsibleSection>
       )}
 
       {!report && sonarIssues.length === 0 && (
@@ -738,15 +754,10 @@ function App() {
       )}
 
       {report?.hasStructure && (
-        <section className="section">
-          <div className="section-head">
-            <div>
-              <h2>Ранжированные проблемы</h2>
-              <p className="section-sub">
-                Объяснения и приоритеты — от GigaChat, severity и правила — из SonarQube
-              </p>
-            </div>
-
+        <CollapsibleSection
+          title="Ранжированные проблемы"
+          subtitle="Объяснения и приоритеты — от GigaChat, severity и правила — из SonarQube"
+          actions={
             <div className="filters">
               {FILTERS.map((item) => {
                 const count =
@@ -764,8 +775,8 @@ function App() {
                 );
               })}
             </div>
-          </div>
-
+          }
+        >
           <div className="findings">
             {visibleFindings.length ? (
               visibleFindings.map((finding) => (
@@ -775,12 +786,11 @@ function App() {
               <p className="empty">Проблем с таким уровнем важности нет.</p>
             )}
           </div>
-        </section>
+        </CollapsibleSection>
       )}
 
       {report && report.generalRecommendations.length > 0 && (
-        <section className="section">
-          <h2>Общие рекомендации</h2>
+        <CollapsibleSection title="Общие рекомендации">
           <div className="recs">
             {report.generalRecommendations.map((item) => (
               <article className="rec" key={item.id}>
@@ -789,7 +799,7 @@ function App() {
               </article>
             ))}
           </div>
-        </section>
+        </CollapsibleSection>
       )}
 
           {report && (
@@ -800,7 +810,8 @@ function App() {
           )}
         </>
       )}
-
+        </>
+      )}
 
       <CheckDialog
         open={checkOpen}
