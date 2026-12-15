@@ -3,7 +3,7 @@ import { LEVELS, parseGigachatReport } from './gigachatReport';
 
 const STEPS = [
   { id: 'clone', label: 'Клонирование репозитория' },
-  { id: 'scan', label: 'Проверка SonarQube' },
+  { id: 'scan', label: 'Проверка SonarQube и Semgrep' },
   { id: 'explain', label: 'Объяснение, приоритизация и roadmap GigaChat' },
 ];
 
@@ -29,9 +29,10 @@ async function requestJson(url, options) {
 
 async function loadLatestSummary() {
   const stamp = Date.now();
-  const [reportResponse, sonarResponse] = await Promise.all([
+  const [reportResponse, sonarResponse, semgrepResponse] = await Promise.all([
     fetch(`/data/gigachat_explanations.txt?ts=${stamp}`, { cache: 'no-store' }),
     fetch(`/data/sonar_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
+    fetch(`/data/semgrep_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
   ]);
 
   if (!reportResponse.ok || !sonarResponse.ok) {
@@ -41,6 +42,7 @@ async function loadLatestSummary() {
   return {
     report: parseGigachatReport(await reportResponse.text()),
     sonar: await sonarResponse.json(),
+    semgrep: semgrepResponse.ok ? await semgrepResponse.json().catch(() => null) : null,
   };
 }
 
@@ -57,7 +59,7 @@ function formatDuration(rawSeconds) {
 function stepIndex(job) {
   if (!job) return -1;
   if (job.stage === 'cloning') return 0;
-  if (job.stage === 'scanning' || job.stage === 'collecting') return 1;
+  if (['scanning', 'semgrep', 'collecting'].includes(job.stage)) return 1;
   if (job.stage === 'analyzing' || job.stage === 'planning') return 2;
   if (job.stage === 'done') return STEPS.length;
   return -1;
@@ -332,7 +334,7 @@ export default function CheckDialog({
             <p className="check-hint">
               {projectKey
                 ? 'Код репозитория скачается заново, а новый результат добавится в историю этого проекта — предыдущие проверки сохранятся.'
-                : 'Код скачается в workspace/, SonarQube проверит качество, GigaChat объяснит и расставит проблемы по важности.'}
+                : 'Код скачается в workspace/, SonarQube и Semgrep проверят качество и безопасность, GigaChat объяснит и расставит проблемы по важности.'}
             </p>
 
             {error && <p className="check-error">{error}</p>}
@@ -412,6 +414,10 @@ export default function CheckDialog({
                 <p>{metrics.coverage ?? '0'}%</p>
               </div>
               <div className="result-card">
+                <p>Находок Semgrep</p>
+                <p>{summary.semgrep?.summary?.total ?? job?.result?.semgrep_issues ?? '—'}</p>
+              </div>
+              <div className="result-card">
                 <p>Время проверки</p>
                 <p>{formatDuration(job?.result?.duration_seconds)}</p>
               </div>
@@ -444,7 +450,7 @@ export default function CheckDialog({
               </ul>
             ) : (
               <p className="check-hint">
-                SonarQube не нашёл проблем — технический долг не обнаружен.
+                SonarQube и Semgrep не нашли проблем — технический долг не обнаружен.
               </p>
             )}
 

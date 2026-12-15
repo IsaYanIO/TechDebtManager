@@ -1,8 +1,8 @@
 # TechDebtManager
 
-Пайплайн технического долга в одном проекте: код из GitHub/GitLab → анализ SonarQube →
-объяснение и ранжирование проблем через GigaChat → React-дашборд с запуском проверки
-прямо из интерфейса.
+Пайплайн технического долга в одном проекте: код из GitHub/GitLab → анализ SonarQube и
+Semgrep (открытая замена PT Application Inspector) → объяснение и ранжирование проблем
+через GigaChat → React-дашборд с запуском проверки прямо из интерфейса.
 
 ```
 GitHub / GitLab
@@ -10,9 +10,10 @@ GitHub / GitLab
       ▼
 workspace/<repo>
       │  sonar-scanner → SonarQube
-      ▼
-data/sonar_full_data.json
-      │  GigaChat
+      ├─► data/sonar_full_data.json
+      │  semgrep (установлен в образе) → Semgrep
+      ├─► data/semgrep_full_data.json
+      │  объединение проблем SonarQube + Semgrep
       ▼
 data/gigachat_explanations.txt
       │  nginx /data
@@ -25,7 +26,7 @@ dashboard (React + Vite)
 ```
 TechDev/
 ├── docker-compose.yml            # db, sonarqube, pipeline, api, dashboard, два туннеля CloudPub
-├── docker/pipeline.Dockerfile    # Python + git + JDK + sonar-scanner
+├── docker/pipeline.Dockerfile    # Python + git + JDK + sonar-scanner + Semgrep и его правила
 ├── main.py                       # все этапы пайплайна в одном файле
 ├── api.py                        # FastAPI для запуска проверки из дашборда
 ├── auth.py                       # вход в дашборд: пользователи и сессии в SQLite
@@ -165,7 +166,11 @@ docker compose start api
    при необходимости — ветку и токен для приватного репозитория.
 4. Нажмите **«Скачать и проверить»**.
 
-Окно покажет этапы: клонирование → проверка SonarQube → объяснение GigaChat → приоритизация и roadmap.
+Окно покажет этапы: клонирование → проверка SonarQube и Semgrep → объяснение GigaChat → приоритизация и roadmap.
+
+После SonarQube пайплайн запускает Semgrep CE и сохраняет отдельный JSON-отчёт
+`semgrep_full_data.json`. Находки Semgrep добавляются в общий список проблем для GigaChat
+(с пометкой источника) и показываются в дашборде отдельной секцией.
 
 Кроме SonarQube, пайплайн берёт метрики активности репозитория из GitHub API или GitLab API
 (звёзды, форки, открытые issues, коммиты и авторы за 90 дней, участники, среднее время до merge).
@@ -184,8 +189,9 @@ docker compose start api
 обновляются автоматически.
 
 Проверка выполняется в отдельном сервисе `api`: код скачивается в `workspace/`,
-SonarQube анализирует проект под ключом `<PROJECT_KEY>-<owner>-<repo>`, отчёт
-сохраняется в `data/`.
+SonarQube анализирует проект под ключом `<PROJECT_KEY>-<owner>-<repo>`, отчёты
+SonarQube и Semgrep сохраняются в `data/` и в папку проверки
+`data/projects/<проект>/runs/<время>/`.
 
 ### 6. Пайплайн из командной строки
 
@@ -195,13 +201,15 @@ docker compose run --rm --build pipeline all --repo https://github.com/owner/rep
 
 Контейнер `pipeline` одноразовый: скачивает код в `workspace/`, запускает
 `sonar-scanner` внутри себя (SonarQube доступен как `http://sonarqube:9000`),
-сохраняет отчёт в `data/` и отправляет проблемы в GigaChat.
+затем `semgrep` (инструмент и правила уже в образе), сохраняет отчёты в `data/`
+и отправляет объединённые проблемы в GigaChat.
 
 Отдельные этапы:
 
 ```bash
 docker compose run --rm pipeline clone --repo https://github.com/owner/repo
 docker compose run --rm pipeline sonar
+docker compose run --rm pipeline semgrep
 docker compose run --rm pipeline explain
 ```
 
@@ -351,9 +359,11 @@ docker compose up -d sonarqube
 python main.py all --repo https://github.com/owner/repo --start-sonarqube
 ```
 
-Этапы по отдельности: `python main.py clone|sonar|explain`, подробности — `python main.py --help`.
+Этапы по отдельности: `python main.py clone|sonar|semgrep|explain`, подробности — `python main.py --help`.
 Локальный `sonar-scanner` используется, если установлен; иначе скрипт запускает
-контейнер `sonarsource/sonar-scanner-cli`.
+контейнер `sonarsource/sonar-scanner-cli`. Semgrep устанавливается из
+`requirements.txt`; если локального `semgrep` нет, скрипт запускает его через
+локальный образ `techdebtmanager-pipeline:latest`.
 
 Дашборд для разработки:
 
@@ -390,6 +400,30 @@ http://localhost:5173. Данные в dev-режиме отдаёт плаги�
 Определённый стек виден в окне проверки на шаге «Проверка SonarQube», например:
 `десктоп/сервер (.NET) + сайт (веб); SonarQube проверит: HTML, C#, JavaScript, CSS`.
 
+## Semgrep: проверка безопасности кода
+
+Semgrep Community Edition встроен вместо PT Application Inspector и работает по той же
+схеме, что и SonarQube:
+
+1. Образ `docker/pipeline.Dockerfile` при сборке ставит `semgrep==1.189.0` из
+   `requirements.txt` и кладёт правила `p/default` в `/opt/semgrep-rules/default.yml`.
+   При проверке инструмент и правила не скачиваются из сети.
+2. После сбора данных SonarQube пайплайн запускает `semgrep scan --json` по коду
+   в `workspace/` и сохраняет нормализованный JSON-отчёт `data/semgrep_full_data.json`.
+   В отчёте есть `summary` (число находок по уровням, число ошибок и файлов),
+   `findings` (правило, файл, строка, сообщение, severity, CWE, OWASP, ссылки)
+   и список проверенных файлов.
+3. Находки Semgrep добавляются в `data/sonar_full_data.json` в поле `issues` с
+   `source: "semgrep"` и в `semgrep` (краткая сводка). GigaChat получает проблемы
+   обоих инструментов и ранжирует их вместе.
+4. Отчёты сохраняются в `data/projects/<проект>/` и в каждую папку
+   `runs/<время>/`, а дашборд показывает секцию «Semgrep» с находками и сводкой.
+
+Настройки (необязательно): `SEMGREP_RULES_DIR` — папка локальных правил, по умолчанию
+`/opt/semgrep-rules`; `SEMGREP_CONFIG` — конкретный файл или папка правил для CLI.
+Отдельный запуск: `docker compose run --rm pipeline semgrep` или
+`docker compose run --rm pipeline explain`.
+
 ## Дашборд
 
 Что показывает:
@@ -416,14 +450,16 @@ http://localhost:5173. Данные в dev-режиме отдаёт плаги�
   пилота: снижение Change lead time на 15% и более;
 - дату проверки и время, которое она заняла (для проектов, проверенных через API);
 - сводку проекта из SonarQube (баги, код-смеллы, уязвимости, покрытие, техдолг, Quality Gate);
+- отдельную секцию «Semgrep»: сводка находок и список уязвимостей с файлом, строкой, правилом и CWE;
 - проблемы, объяснённые GigaChat: «что не так», «почему это важно», причина приоритета и рекомендация;
 - ранжирование от критичных к менее важным с фильтром по уровню;
 - сверку каждой проблемы с исходной issue SonarQube (severity, правило, трудозатраты);
 - полный текст ответа GigaChat в свёрнутом блоке;
 - окно запуска проверки нового репозитория с прогрессом и итогами.
 
-Данные читаются при открытии страницы из `/data/gigachat_explanations.txt` и
-`/data/sonar_full_data.json`. Если файлов ещё нет, дашборд предложит запустить проверку.
+Данные читаются при открытии страницы из `/data/gigachat_explanations.txt`,
+`/data/sonar_full_data.json` и `/data/semgrep_full_data.json`. Если файлов ещё нет,
+дашборд предложит запустить проверку.
 
 ### Сравнение «до/после» и Change lead time
 
@@ -465,6 +501,9 @@ PR/MR до слияния по GitHub/GitLab API; если в репозитор
 - **«Проверка уже выполняется»** — одновременно идёт одна проверка, дождитесь завершения.
 - **401/403 при сканировании** — проверьте `SONAR_TOKEN` и что токен от того же экземпляра SonarQube.
 - **SonarQube долго стартует** — проверка ждёт до 600 секунд; смотрите `docker compose logs -f sonarqube`.
+- **В журнале «Semgrep не выполнен»** — образ `api`/`pipeline` собран без Semgrep.
+  Выполните полную пересборку: `docker compose build pipeline api`, затем
+  `docker compose up -d --force-recreate api dashboard` (правила лежат в образе).
 - **Дашборд пишет об ошибке данных** — выполните проверку из интерфейса или прогон пайплайна.
 - **Порт занят** — порт дашборда задаётся переменной `DASHBOARD_PORT` (по умолчанию 8081),
   API — `API_PORT` (по умолчанию 8000):

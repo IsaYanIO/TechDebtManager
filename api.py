@@ -371,11 +371,22 @@ def save_project_result(project_key, repo, duration_seconds, issues, repo_url=No
     run_dir = directory / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    for source in (pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH, pipeline.ROADMAP_PATH):
+    for source in (
+        pipeline.SONAR_DATA_PATH,
+        pipeline.SEMGREP_DATA_PATH,
+        pipeline.GIGACHAT_REPORT_PATH,
+        pipeline.ROADMAP_PATH,
+    ):
         if source.exists():
             # Самый свежий результат — рядом с папками проверок, история — в runs/.
             shutil.copy2(source, directory / source.name)
             shutil.copy2(source, run_dir / source.name)
+
+    # Если Semgrep в этой проверке не сработал, не показываем отчёт прошлой проверки.
+    if not pipeline.SEMGREP_DATA_PATH.exists():
+        for stale in (directory / pipeline.SEMGREP_DATA_PATH.name, run_dir / pipeline.SEMGREP_DATA_PATH.name):
+            if stale.exists():
+                stale.unlink()
 
     scanned_at = now()
 
@@ -451,6 +462,7 @@ def sync_latest_result():
 
     for filename in (
         pipeline.SONAR_DATA_PATH.name,
+        pipeline.SEMGREP_DATA_PATH.name,
         pipeline.GIGACHAT_REPORT_PATH.name,
         pipeline.ROADMAP_PATH.name,
     ):
@@ -680,7 +692,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             project_key, sonar_url, sonar_token, timeout=600, task_id=task_id
         )
 
-        update_job(job_id, stage="collecting", message="Собираю метрики и issues")
+        update_job(job_id, stage="collecting", message="Собираю метрики SonarQube и запускаю Semgrep")
         payload = pipeline.collect_sonar_data(
             project_key,
             sonar_url,
@@ -690,7 +702,19 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             branch=branch,
             token=git_token or "",
         )
+        try:
+            update_job(job_id, stage="semgrep", message="Semgrep проверяет безопасность кода")
+            pipeline.run_semgrep(destination, project_key=project_key)
+            merged = pipeline.merge_semgrep_into_sonar_data(project_key)
+            if merged is not None:
+                payload = merged
+        except pipeline.PipelineError as exc:
+            pipeline.log(f"⚠️  Semgrep не выполнен: {exc}")
+            pipeline._remove_file(pipeline.SEMGREP_DATA_PATH)
         issues = payload.get("issues") or []
+        semgrep_issues = len(
+            [item for item in issues if isinstance(item, dict) and item.get("source") == "semgrep"]
+        )
 
         if issues:
             update_job(job_id, stage="analyzing", message="GigaChat объясняет и ранжирует проблемы")
@@ -708,7 +732,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             )
         else:
             pipeline.GIGACHAT_REPORT_PATH.write_text(
-                "SonarQube не нашёл проблем в проекте.\n", encoding="utf-8"
+                "SonarQube и Semgrep не нашли проблем в проекте.\n", encoding="utf-8"
             )
             pipeline.persist_roadmap(
                 [],
@@ -738,6 +762,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
                 "project_key": project_key,
                 "directory": entry["directory"],
                 "issues": len(issues),
+                "semgrep_issues": semgrep_issues,
                 "duration_seconds": duration_seconds,
                 "scanned_at": entry["scanned_at"],
                 "branch": branch_name,

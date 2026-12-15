@@ -4,9 +4,11 @@
 
 Этапы:
     1. clone   — копирует код репозитория GitHub/GitLab в workspace/<repo>;
-    2. sonar   — (опционально) поднимает SonarQube в Docker, запускает
+    2.     sonar   — (опционально) поднимает SonarQube в Docker, запускает
                  sonar-scanner и собирает метрики и issues в
                  data/sonar_full_data.json;
+    2.1 semgrep — запускает Semgrep CE (установлен в образе) и сохраняет
+                 JSON-отчёт в data/semgrep_full_data.json;
     3. explain — отправляет найденные проблемы в GigaChat и сохраняет
                  объяснения, ранжирование и рекомендации в
                  data/gigachat_explanations.txt.
@@ -46,8 +48,25 @@ WORKSPACE_DIR = BASE_DIR / "workspace"
 SONAR_COMPOSE_FILE = BASE_DIR / "docker-compose.yml"  # сервис sonarqube в общем compose
 
 SONAR_DATA_PATH = DATA_DIR / "sonar_full_data.json"
+SEMGREP_DATA_PATH = DATA_DIR / "semgrep_full_data.json"
 GIGACHAT_REPORT_PATH = DATA_DIR / "gigachat_explanations.txt"
 ROADMAP_PATH = DATA_DIR / "roadmap.json"
+
+DEFAULT_SEMGREP_RULES_DIR = "/opt/semgrep-rules"
+SEMGREP_EXCLUDES = (
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "coverage",
+    "vendor",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".scannerwork",
+)
+SEMGREP_SEVERITY_MAP = {"ERROR": "CRITICAL", "WARNING": "MAJOR", "INFO": "MINOR"}
+SEVERITY_ORDER = {"BLOCKER": 0, "CRITICAL": 1, "MAJOR": 2, "MINOR": 3, "INFO": 4}
 
 DEFAULT_PROJECT_KEY = "TechDebtManager"
 DEFAULT_SONAR_URL = "http://localhost:9000"
@@ -1242,7 +1261,7 @@ def process_with_sonar(args, source):
             args.project_key, sonar_url, args.sonar_token, args.scan_timeout, task_id
         )
 
-    return collect_sonar_data(
+    payload = collect_sonar_data(
         args.project_key,
         sonar_url,
         args.sonar_token,
@@ -1251,6 +1270,336 @@ def process_with_sonar(args, source):
         branch=getattr(args, "branch", None),
         token=getattr(args, "git_token", "") or "",
     )
+
+    try:
+        run_semgrep(source, project_key=args.project_key)
+        merged = merge_semgrep_into_sonar_data(args.project_key)
+        if merged is not None:
+            payload = merged
+    except PipelineError as exc:
+        log(f"⚠️  Semgrep не выполнен: {exc}")
+        _remove_file(SEMGREP_DATA_PATH)
+
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 2.1 Semgrep: статический анализ безопасности кода
+# ---------------------------------------------------------------------------
+
+def _remove_file(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def semgrep_config_path():
+    """Локальные правила Semgrep: из образа Docker или переопределённые в .env."""
+    for name in ("SEMGREP_CONFIG", "SEMGREP_RULES_DIR"):
+        value = read_setting(name)
+        if value:
+            return value
+    return DEFAULT_SEMGREP_RULES_DIR
+
+
+def normalize_semgrep_finding(result):
+    """Приводит одну находку Semgrep к единому виду для JSON-отчёта."""
+    if not isinstance(result, dict):
+        return None
+    extra = result.get("extra") if isinstance(result.get("extra"), dict) else {}
+    meta = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
+    start = result.get("start") if isinstance(result.get("start"), dict) else {}
+    end = result.get("end") if isinstance(result.get("end"), dict) else {}
+
+    def as_list(value):
+        if isinstance(value, list):
+            return [str(item) for item in value if item is not None]
+        return [str(value)] if value else []
+
+    raw_severity = str(extra.get("severity") or "WARNING").upper()
+    severity = SEMGREP_SEVERITY_MAP.get(raw_severity, "MAJOR")
+    category = str(meta.get("category") or "security")
+    category_lower = category.lower()
+    if "correctness" in category_lower or "bug" in category_lower:
+        issue_type = "BUG"
+    elif "maintain" in category_lower or "best-practice" in category_lower:
+        issue_type = "CODE_SMELL"
+    else:
+        issue_type = "VULNERABILITY"
+
+    rule = str(result.get("check_id") or "semgrep")
+    file_path = str(result.get("path") or "").replace("\\", "/")
+    line = start.get("line")
+    column = start.get("col")
+    fingerprint = result.get("fingerprint") or extra.get("fingerprint")
+    return {
+        "id": f"{rule}:{file_path}:{line}:{column}",
+        "check_id": rule,
+        "rule": rule,
+        "message": str(extra.get("message") or "").strip(),
+        "category": category,
+        "type": issue_type,
+        "semgrep_severity": raw_severity,
+        "severity": severity,
+        "file": file_path,
+        "line": line,
+        "end_line": end.get("line"),
+        "column": column,
+        "end_column": end.get("col"),
+        "cwe": as_list(meta.get("cwe")),
+        "owasp": as_list(meta.get("owasp")),
+        "confidence": meta.get("confidence"),
+        "impact": meta.get("impact"),
+        "likelihood": meta.get("likelihood"),
+        "references": as_list(meta.get("references")),
+        "fix": extra.get("fix") if isinstance(extra.get("fix"), str) else None,
+        "fingerprint": fingerprint,
+    }
+
+
+def _semgrep_issue_key(issue):
+    severity = str((issue or {}).get("severity") or "").upper()
+    return (
+        SEVERITY_ORDER.get(severity, 5),
+        0 if (issue or {}).get("source") == "semgrep" else 1,
+        str((issue or {}).get("component") or ""),
+        (issue or {}).get("line") or 0,
+    )
+
+
+def sorted_issues(data):
+    """Issues SonarQube и Semgrep в одном списке: сначала самые серьёзные."""
+    return sorted(list((data or {}).get("issues") or []), key=_semgrep_issue_key)
+
+
+def run_semgrep(source, output_path=SEMGREP_DATA_PATH, project_key=None, config=None, timeout=DEFAULT_TIMEOUT):
+    """Запускает Semgrep CE и сохраняет нормализованный JSON-отчёт.
+
+    В контейнере semgrep и правила уже лежат в образе, поэтому при проверке
+    инструмент и правила не скачиваются из сети.
+    """
+    source = Path(source).resolve()
+    if not source.is_dir():
+        raise PipelineError(f"Папка с кодом не найдена: {source}")
+
+    config = str(config or semgrep_config_path())
+    semgrep = shutil.which("semgrep")
+    local_config = Path(config).expanduser()
+    config_is_path = local_config.is_absolute() or config.startswith((".", "~")) or "\\" in config
+    run_cwd = str(source)
+    command = []
+
+    # Локальный semgrep используем, только если его правила доступны на хосте;
+    # иначе запускаем semgrep из образа, где правила уже лежат в /opt/semgrep-rules.
+    if semgrep and (not config_is_path or local_config.exists()):
+        command = [
+            semgrep,
+            "scan",
+            "--json",
+            "--config",
+            config,
+            "--metrics",
+            "off",
+            "--disable-version-check",
+            "--timeout",
+            "30",
+        ]
+    else:
+        docker = shutil.which("docker")
+        if not docker:
+            raise PipelineError(
+                "Не найден semgrep. Запустите анализ в контейнере: docker compose run --rm pipeline semgrep"
+            )
+        mount_path = str(source).replace("\\", "/")
+        container_config = config
+        command = [
+            docker,
+            "run",
+            "--rm",
+            "--entrypoint",
+            "semgrep",
+            "-v",
+            f"{mount_path}:/src:ro",
+            "-w",
+            "/src",
+        ]
+        if local_config.exists():
+            local_config = local_config.resolve()
+            mount_config = str(local_config).replace("\\", "/")
+            if local_config.is_file():
+                command += ["-v", f"{mount_config}:/semgrep-config.yml:ro"]
+                container_config = "/semgrep-config.yml"
+            else:
+                command += ["-v", f"{mount_config}:/semgrep-rules:ro"]
+                container_config = "/semgrep-rules"
+        command += [
+            "techdebtmanager-pipeline:latest",
+            "scan",
+            "--json",
+            "--config",
+            container_config,
+            "--metrics",
+            "off",
+            "--disable-version-check",
+            "--timeout",
+            "30",
+        ]
+
+    for pattern in SEMGREP_EXCLUDES:
+        command += ["--exclude", pattern]
+
+    log(f"🛡️  Запуск Semgrep (правила: {config})...")
+    try:
+        result = subprocess.run(
+            command,
+            cwd=run_cwd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError(f"Semgrep не завершился за {timeout} с") from exc
+    except OSError as exc:
+        raise PipelineError(f"Не удалось запустить Semgrep: {exc}") from exc
+
+    raw = None
+    if result.stdout and result.stdout.strip():
+        try:
+            raw = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raw = None
+
+    if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
+        details = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = " | ".join(line.strip() for line in details[-3:] if line.strip())
+        raise PipelineError(
+            f"Semgrep завершился с ошибкой (код {result.returncode}): {tail or 'нет вывода'}"
+        )
+
+    findings = []
+    for item in raw.get("results") or []:
+        finding = normalize_semgrep_finding(item)
+        if finding:
+            findings.append(finding)
+    findings.sort(
+        key=lambda item: (
+            SEVERITY_ORDER.get(str(item.get("severity")).upper(), 5),
+            item.get("file") or "",
+            item.get("line") or 0,
+        )
+    )
+
+    by_severity = {level: 0 for level in ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")}
+    by_semgrep_severity = {level: 0 for level in ("ERROR", "WARNING", "INFO")}
+    for finding in findings:
+        by_severity[finding["severity"]] = by_severity.get(finding["severity"], 0) + 1
+        raw_level = finding["semgrep_severity"]
+        by_semgrep_severity[raw_level] = by_semgrep_severity.get(raw_level, 0) + 1
+
+    errors = []
+    for error in raw.get("errors") or []:
+        if isinstance(error, dict):
+            errors.append(
+                {
+                    "type": error.get("type"),
+                    "message": error.get("message") or error.get("code"),
+                    "path": error.get("path"),
+                }
+            )
+
+    paths = raw.get("paths") if isinstance(raw.get("paths"), dict) else {}
+    scanned = paths.get("scanned") if isinstance(paths.get("scanned"), list) else []
+    payload = {
+        "tool": "semgrep",
+        "version": raw.get("version"),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "project_key": project_key,
+        "config": config,
+        "summary": {
+            "total": len(findings),
+            "by_severity": by_severity,
+            "by_semgrep_severity": by_semgrep_severity,
+            "files_scanned": len(scanned),
+            "errors": len(errors),
+        },
+        "findings": findings,
+        "errors": errors,
+        "scanned_files": scanned,
+    }
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    log(
+        f"🛡️  Semgrep: находок {len(findings)} (ERROR: {by_semgrep_severity.get('ERROR', 0)}, "
+        f"WARNING: {by_semgrep_severity.get('WARNING', 0)}, INFO: {by_semgrep_severity.get('INFO', 0)}), "
+        f"файлов: {len(scanned)}"
+    )
+    log(f"💾 Данные Semgrep сохранены: {output_path}")
+    return payload
+
+
+def merge_semgrep_into_sonar_data(project_key, sonar_path=SONAR_DATA_PATH, semgrep_path=SEMGREP_DATA_PATH):
+    """Добавляет находки Semgrep в общий список проблем для GigaChat и дашборда."""
+    sonar_path = Path(sonar_path)
+    semgrep_path = Path(semgrep_path)
+    if not sonar_path.is_file() or not semgrep_path.is_file():
+        return None
+    try:
+        payload = json.loads(sonar_path.read_text(encoding="utf-8"))
+        report = json.loads(semgrep_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PipelineError(f"Не удалось объединить данные Semgrep: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(report, dict):
+        raise PipelineError("Данные Semgrep или SonarQube имеют неверный формат")
+
+    base_issues = [
+        issue
+        for issue in (payload.get("issues") or [])
+        if not (isinstance(issue, dict) and issue.get("source") == "semgrep")
+    ]
+    semgrep_issues = []
+    for finding in report.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        file_path = finding.get("file") or "?"
+        identifier = finding.get("fingerprint") or (
+            f"{finding.get('rule')}:{file_path}:{finding.get('line')}:{finding.get('column')}"
+        )
+        semgrep_issues.append(
+            {
+                "key": f"semgrep:{identifier}",
+                "rule": finding.get("rule") or "semgrep",
+                "severity": finding.get("severity") or "MAJOR",
+                "type": finding.get("type") or "VULNERABILITY",
+                "component": f"{project_key}:{file_path}",
+                "project": project_key,
+                "line": finding.get("line"),
+                "message": finding.get("message") or "Находка Semgrep",
+                "effort": "",
+                "source": "semgrep",
+                "semgrep_severity": finding.get("semgrep_severity"),
+                "cwe": finding.get("cwe") or [],
+                "owasp": finding.get("owasp") or [],
+                "category": finding.get("category"),
+            }
+        )
+
+    payload["issues"] = sorted(base_issues + semgrep_issues, key=_semgrep_issue_key)
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    payload["semgrep"] = {
+        "generated_at": report.get("generated_at"),
+        "version": report.get("version"),
+        "total": len(semgrep_issues),
+        "by_severity": summary.get("by_severity") or {},
+        "by_semgrep_severity": summary.get("by_semgrep_severity") or {},
+    }
+    sonar_path.write_text(json.dumps(payload, indent=4, ensure_ascii=False), encoding="utf-8")
+    log(f"🔗 Находки Semgrep добавлены в общий отчёт: +{len(semgrep_issues)}")
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1277,26 +1626,31 @@ def build_analysis_prompt(data):
         value = metrics.get(key)
         return fallback if value in (None, "") else value
 
-    issues = data.get("issues") or []
+    issues = sorted_issues(data)
+    semgrep_summary = data.get("semgrep") if isinstance(data.get("semgrep"), dict) else {}
     lines = []
     for issue in issues[:MAX_ISSUES]:
         component = str(issue.get("component", "?")).split(":")[-1]
+        source = issue.get("source")
+        source_note = f", источник: {source}" if source else ""
         lines.append(
             f"- [{issue.get('severity', 'UNKNOWN')}] {issue.get('type', 'ISSUE')} "
             f"в {component}:{issue.get('line', '?')}: {issue.get('message', 'Без описания')} "
-            f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort', 'неизвестно')})"
+            f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort') or 'неизвестно'}{source_note})"
         )
 
     if not lines:
-        raise PipelineError("В данных SonarQube нет проблем — объяснять нечего.")
+        raise PipelineError("В данных SonarQube и Semgrep нет проблем — объяснять нечего.")
 
     truncated = ""
     if len(issues) > MAX_ISSUES:
         truncated = f"\n(показаны первые {MAX_ISSUES} из {len(issues)} проблем)"
 
     project_key = data.get("project_key", DEFAULT_PROJECT_KEY)
+    semgrep_count = semgrep_summary.get("total")
+    semgrep_line = f"\n- находок Semgrep: {semgrep_count}" if semgrep_count is not None else ""
 
-    return f"""Ты — опытный техлид и наставник. Ниже — проблемы, найденные SonarQube в проекте «{project_key}».
+    return f"""Ты — опытный техлид и наставник. Ниже — проблемы, найденные SonarQube и Semgrep в проекте «{project_key}».
 
 Статистика проекта:
 - строк кода (ncloc): {metric("ncloc")}
@@ -1305,7 +1659,7 @@ def build_analysis_prompt(data):
 - код-смеллов: {metric("code_smells")}
 - покрытие тестами: {metric("coverage")} %
 - технический долг: {metric("sqale_index")} минут
-- дублирование: {metric("duplicated_lines_density")} %
+- дублирование: {metric("duplicated_lines_density")} %{semgrep_line}
 
 Проблемы:
 {chr(10).join(lines)}{truncated}
@@ -1426,7 +1780,7 @@ TYPE_RISK_BONUS = {"VULNERABILITY": 1, "BUG": 1}
 def issue_rows(data):
     """Проблемы из данных SonarQube в едином виде для промптов и разбора."""
     rows = []
-    for index, issue in enumerate((data.get("issues") or [])[:MAX_ISSUES], start=1):
+    for index, issue in enumerate(sorted_issues(data)[:MAX_ISSUES], start=1):
         component = str(issue.get("component", "?")).split(":")[-1]
         rows.append(
             {
@@ -1438,6 +1792,7 @@ def issue_rows(data):
                 "message": issue.get("message", "Без описания"),
                 "rule": issue.get("rule", "?"),
                 "effort": issue.get("effort") or "неизвестно",
+                "source": issue.get("source") or "sonarqube",
             }
         )
     return rows
@@ -1475,22 +1830,26 @@ def build_prioritization_prompt(data):
 
     rows = issue_rows(data)
     if not rows:
-        raise PipelineError("В данных SonarQube нет проблем — приоритизировать нечего.")
+        raise PipelineError("В данных SonarQube и Semgrep нет проблем — приоритизировать нечего.")
 
     issue_lines = []
     for row in rows:
         line = f"{row['line']}" if row["line"] is not None else "?"
         issue_lines.append(
             f"#{row['n']} [{row['severity']}] {row['type']} в {row['file']}:{line} — "
-            f"{row['message']} (правило: {row['rule']}, трудозатраты: {row['effort']})"
+            f"{row['message']} (правило: {row['rule']}, трудозатраты: {row['effort']}, "
+            f"источник: {row['source']})"
         )
     truncated = ""
-    issues = data.get("issues") or []
+    issues = sorted_issues(data)
     if len(issues) > MAX_ISSUES:
         truncated = f"\n(показаны первые {MAX_ISSUES} из {len(issues)} проблем)"
 
     project_key = data.get("project_key", DEFAULT_PROJECT_KEY)
     repo_lines = repo_metrics_lines(data.get("repo_metrics"))
+    semgrep_summary = data.get("semgrep") if isinstance(data.get("semgrep"), dict) else {}
+    semgrep_count = semgrep_summary.get("total")
+    semgrep_line = f"\n- находок Semgrep: {semgrep_count}" if semgrep_count is not None else ""
 
     return f"""Ты — техлид, который строит план модернизации по техническому долгу.
 Проект «{project_key}».
@@ -1502,7 +1861,7 @@ def build_prioritization_prompt(data):
 - код-смеллов: {metric("code_smells")}
 - покрытие тестами: {metric("coverage")} %
 - технический долг: {metric("sqale_index")} минут
-- дублирование: {metric("duplicated_lines_density")} %
+- дублирование: {metric("duplicated_lines_density")} %{semgrep_line}
 
 Метрики репозитория из GitHub/GitLab API:
 {repo_lines}
@@ -1621,6 +1980,7 @@ def fallback_prioritization(data):
                 "severity": row["severity"],
                 "message": row["message"],
                 "effort": row["effort"],
+                "source": row.get("source") or "sonarqube",
                 "technical_risk": risk,
                 "business_criticality": business,
                 "score": score,
@@ -1666,6 +2026,7 @@ def normalize_prioritization(payload, data):
                     "score": score,
                     "level": normalize_level(raw.get("level"), score),
                     "reason": str(raw.get("reason") or ""),
+                    "source": origin.get("source") or "sonarqube",
                 }
             )
     if not items:
@@ -1842,12 +2203,13 @@ def add_sonar_arguments(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="main.py",
-        description="TechDebtManager: GitHub/GitLab -> SonarQube -> GigaChat -> React-дашборд",
+        description="TechDebtManager: GitHub/GitLab -> SonarQube + Semgrep -> GigaChat -> React-дашборд",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
             "  python main.py all --repo https://github.com/owner/repo --start-sonarqube\n"
             "  python main.py sonar --source workspace/repo\n"
+            "  python main.py semgrep --source workspace/repo\n"
             "  python main.py explain"
         ),
     )
@@ -1857,9 +2219,20 @@ def build_parser():
     add_repo_arguments(clone)
     clone.set_defaults(handler=cmd_clone)
 
-    sonar = subparsers.add_parser("sonar", help="Проанализировать код и собрать данные SonarQube")
+    sonar = subparsers.add_parser("sonar", help="Проанализировать код: SonarQube + Semgrep")
     add_sonar_arguments(sonar)
     sonar.set_defaults(handler=cmd_sonar)
+
+    semgrep = subparsers.add_parser("semgrep", help="Проверить безопасность кода через Semgrep и сохранить JSON")
+    semgrep.add_argument("--source", help="Папка с кодом для анализа (по умолчанию последний клон из workspace)")
+    semgrep.add_argument("--project-key", default=read_setting("PROJECT_KEY", DEFAULT_PROJECT_KEY), help="Ключ проекта")
+    semgrep.add_argument(
+        "--semgrep-config",
+        default=read_setting("SEMGREP_CONFIG") or read_setting("SEMGREP_RULES_DIR", DEFAULT_SEMGREP_RULES_DIR),
+        help="Файл или папка локальных правил Semgrep",
+    )
+    semgrep.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Таймаут Semgrep, сек")
+    semgrep.set_defaults(handler=cmd_semgrep)
 
     explain = subparsers.add_parser("explain", help="Объяснить и ранжировать проблемы через GigaChat")
     explain.add_argument("--input", default=str(SONAR_DATA_PATH), help="JSON с данными SonarQube")
@@ -1867,11 +2240,11 @@ def build_parser():
     explain.add_argument("--model", default=read_setting("GIGACHAT_MODEL", DEFAULT_GIGACHAT_MODEL), help="Модель GigaChat")
     explain.set_defaults(handler=cmd_explain)
 
-    pipeline = subparsers.add_parser("all", help="Полный пайплайн: clone -> sonar -> GigaChat")
+    pipeline = subparsers.add_parser("all", help="Полный пайплайн: clone -> SonarQube + Semgrep -> GigaChat")
     add_repo_arguments(pipeline)
     add_sonar_arguments(pipeline)
     pipeline.add_argument("--model", default=read_setting("GIGACHAT_MODEL", DEFAULT_GIGACHAT_MODEL), help="Модель GigaChat")
-    pipeline.add_argument("--skip-gigachat", action="store_true", help="Остановиться после сбора данных SonarQube")
+    pipeline.add_argument("--skip-gigachat", action="store_true", help="Остановиться после сбора данных SonarQube и Semgrep")
     pipeline.set_defaults(handler=cmd_all)
 
     return parser
@@ -1902,7 +2275,22 @@ def cmd_sonar(args):
     if not source.is_dir():
         raise PipelineError(f"Папка с кодом не найдена: {source}")
     process_with_sonar(args, source)
-    log("✅ Этап SonarQube завершён")
+    log("✅ Этапы SonarQube и Semgrep завершены")
+
+
+def cmd_semgrep(args):
+    source = Path(args.source).expanduser() if args.source else default_source_dir()
+    if not source.is_dir():
+        raise PipelineError(f"Папка с кодом не найдена: {source}")
+    run_semgrep(
+        source,
+        project_key=args.project_key,
+        config=args.semgrep_config,
+        timeout=args.timeout,
+    )
+    if SONAR_DATA_PATH.is_file():
+        merge_semgrep_into_sonar_data(args.project_key)
+    log("✅ Этап Semgrep завершён")
 
 
 def cmd_explain(args):
@@ -1932,7 +2320,7 @@ def cmd_all(args):
     credentials = read_setting("GIGACHAT_CREDENTIALS")
     if not credentials:
         raise PipelineError(
-            "Данные SonarQube собраны, но GIGACHAT_CREDENTIALS не задан — добавьте ключ в .env."
+            "Данные SonarQube и Semgrep собраны, но GIGACHAT_CREDENTIALS не задан — добавьте ключ в .env."
         )
     explain_and_rank_with_gigachat(SONAR_DATA_PATH, GIGACHAT_REPORT_PATH, credentials, args.model)
     try:

@@ -12,6 +12,7 @@ FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     SONAR_SCANNER_HOME=/opt/sonar-scanner \
+    SEMGREP_RULES_DIR=/opt/semgrep-rules \
     PATH=/opt/sonar-scanner/bin:/root/.dotnet/tools:$PATH \
     DOTNET_ROOT=/usr/share/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
@@ -29,6 +30,12 @@ RUN apt-get update \
 
 COPY --from=scanner /opt/sonar-scanner /opt/sonar-scanner
 COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
+
+# Правила Semgrep p/default кладём в образ на этапе сборки. При проверке
+# Semgrep не скачивает ни инструмент, ни правила из сети.
+RUN mkdir -p /opt/semgrep-rules \
+    && curl -fsSL https://semgrep.dev/c/p/default -o /opt/semgrep-rules/default.yml \
+    && test -s /opt/semgrep-rules/default.yml
 
 # 11.3.0 — последняя версия Scanner for .NET, совместимая с SonarQube 9.9
 # (12.x требует SonarQube 2025.1+).

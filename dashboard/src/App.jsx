@@ -85,11 +85,12 @@ async function prepareProject(project) {
 }
 
 async function loadPipelineData(directory, { withReport = true } = {}) {
-  const [reportResponse, sonarResponse, roadmapResponse, comparisonResponse] = await Promise.all([
+  const [reportResponse, sonarResponse, semgrepResponse, roadmapResponse, comparisonResponse] = await Promise.all([
     withReport
       ? fetchPipelineFile(directory, 'gigachat_explanations.txt', { optional: true })
       : null,
     fetchPipelineFile(directory, 'sonar_full_data.json', { optional: true }),
+    fetchPipelineFile(directory, 'semgrep_full_data.json', { optional: true }),
     fetchPipelineFile(directory, 'roadmap.json', { optional: true }),
     fetchPipelineFile(directory, 'comparison.json', { optional: true }),
   ]);
@@ -116,9 +117,19 @@ async function loadPipelineData(directory, { withReport = true } = {}) {
     }
   }
 
+  let semgrep = null;
+  if (semgrepResponse) {
+    try {
+      semgrep = await semgrepResponse.json();
+    } catch {
+      semgrep = null;
+    }
+  }
+
   return {
     report: reportResponse ? parseGigachatReport(await reportResponse.text()) : null,
     sonar: await sonarResponse.json(),
+    semgrep,
     roadmap,
     comparison,
   };
@@ -321,7 +332,9 @@ function FindingCard({ finding }) {
 
         {finding.sonar && (
           <p className="sonar">
-            SonarQube: <b>{finding.sonar.severity}</b> · правило {finding.sonar.rule}
+            {finding.sonar.source === 'semgrep' ? 'Semgrep' : 'SonarQube'}:{' '}
+            <b>{finding.sonar.severity}</b> · правило {finding.sonar.rule}
+            {finding.sonar.semgrep_severity ? ` · ${finding.sonar.semgrep_severity}` : ''}
             {finding.sonar.effort ? ` · ${finding.sonar.effort}` : ''}
           </p>
         )}
@@ -515,6 +528,9 @@ function App() {
   const sonar = data?.sonar ?? null;
   const roadmapData = data?.roadmap ?? null;
   const repoMetrics = sonar?.repo_metrics ?? null;
+  const semgrep = data?.semgrep ?? null;
+  const semgrepFindings = semgrep?.findings ?? [];
+  const semgrepSummary = semgrep?.summary ?? {};
   const comparisonData = data?.comparison ?? null;
   const leadComparison = comparisonData?.available ? comparisonData.change_lead_time ?? null : null;
   const leadHasBoth =
@@ -627,7 +643,7 @@ function App() {
               <span className="brand-mark">TD</span>
               <div>
                 <p className="brand-name">TechDebtManager</p>
-                <p className="brand-sub">SonarQube → GigaChat → React</p>
+                <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
               </div>
             </div>
 
@@ -777,16 +793,16 @@ function App() {
               {!report ? (
                 <>
                   GigaChat-объяснения для этой проверки не сохранены — показаны метрики и
-                  проблемы из отчёта SonarQube.
+                  проблемы из отчётов SonarQube и Semgrep.
                 </>
               ) : report.counts.total > 0 ? (
                 <>
                   GigaChat объяснил {report.counts.total}{' '}
-                  {plural(report.counts.total, 'проблему', 'проблемы', 'проблем')} из отчёта
-                  SonarQube и расставил их по важности — от критичных к косметическим.
+                  {plural(report.counts.total, 'проблему', 'проблемы', 'проблем')} из отчётов
+                  SonarQube и Semgrep и расставил их по важности — от критичных к косметическим.
                 </>
               ) : (
-                <>SonarQube не нашёл проблем в этом проекте — проверка чистая.</>
+                <>SonarQube и Semgrep не нашли проблем в этом проекте — проверка чистая.</>
               )}
             </p>
 
@@ -832,6 +848,7 @@ function App() {
                           {item.line ? <b>:{item.line}</b> : null}
                         </span>
                         {item.severity && <span className="pill">{item.severity}</span>}
+                        {item.source === 'semgrep' && <span className="pill">Semgrep</span>}
                       </div>
                       <p className="finding-text">{item.title}</p>
                       <div className="score-row">
@@ -1007,6 +1024,57 @@ function App() {
             </CollapsibleSection>
           )}
 
+          {semgrep && (
+            <CollapsibleSection
+              title="Semgrep"
+              subtitle={`Статический анализ безопасности кода · находок: ${semgrepSummary.total ?? semgrepFindings.length}${semgrep.version ? ` · Semgrep ${semgrep.version}` : ''}`}
+            >
+              <div className="repo-metrics">
+                {[
+                  ['Находок', semgrepSummary.total ?? semgrepFindings.length],
+                  ['ERROR', semgrepSummary.by_semgrep_severity?.ERROR ?? 0],
+                  ['WARNING', semgrepSummary.by_semgrep_severity?.WARNING ?? 0],
+                  ['INFO', semgrepSummary.by_semgrep_severity?.INFO ?? 0],
+                  ['Файлов проверено', semgrepSummary.files_scanned ?? 0],
+                  ['Ошибок сканирования', semgrepSummary.errors ?? 0],
+                ].map(([label, value]) => (
+                  <div className="repo-metric" key={label}>
+                    <span>{label}</span>
+                    <b>{new Intl.NumberFormat('ru-RU').format(Number(value) || 0)}</b>
+                  </div>
+                ))}
+              </div>
+              {semgrepFindings.length > 0 ? (
+                <div className="findings">
+                  {semgrepFindings.map((item, index) => (
+                    <article
+                      className="card no-rank"
+                      key={item.id || `${item.rule}-${item.file}-${item.line}-${index}`}
+                    >
+                      <div className="card-content">
+                        <div className="card-head">
+                          <span className="pill">{item.semgrep_severity || item.severity}</span>
+                          <span className="location">
+                            {item.file}
+                            {item.line ? <b>:{item.line}</b> : null}
+                          </span>
+                          <span className="pill">{item.type}</span>
+                        </div>
+                        <p className="finding-text">{item.message}</p>
+                        <p className="sonar">
+                          Semgrep: правило <b>{item.rule}</b>
+                          {item.cwe?.length ? ` · ${item.cwe.join(', ')}` : ''}
+                        </p>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty">Semgrep не нашёл проблем безопасности в этом проекте.</p>
+              )}
+            </CollapsibleSection>
+          )}
+
           {report && !report.hasStructure && report.counts.total > 0 && (
         <p className="notice">
           Не удалось разобрать структуру ответа GigaChat — ниже приведён полный текст.
@@ -1015,15 +1083,15 @@ function App() {
 
       {report && report.counts.total === 0 && (
         <p className="empty">
-          SonarQube не нашёл проблем в этом проекте — технический долг не обнаружен.
+          SonarQube и Semgrep не нашли проблем в этом проекте — технический долг не обнаружен.
           Можно проверить другой репозиторий.
         </p>
       )}
 
       {!report && sonarIssues.length > 0 && (
         <CollapsibleSection
-          title="Проблемы SonarQube"
-          subtitle="Отчёт GigaChat за эту проверку не сохранился — показаны исходные находки SonarQube"
+          title="Проблемы SonarQube и Semgrep"
+          subtitle="Отчёт GigaChat за эту проверку не сохранился — показаны исходные находки SonarQube и Semgrep"
         >
           <div className="findings">
             {sonarIssues.map((issue) => (
@@ -1052,14 +1120,14 @@ function App() {
 
       {!report && sonarIssues.length === 0 && (
         <p className="empty">
-          SonarQube не нашёл проблем в этом проекте — технический долг не обнаружен.
+          SonarQube и Semgrep не нашли проблем в этом проекте — технический долг не обнаружен.
         </p>
       )}
 
       {report?.hasStructure && (
         <CollapsibleSection
           title="Ранжированные проблемы"
-          subtitle="Объяснения и приоритеты — от GigaChat, severity и правила — из SonarQube"
+          subtitle="Объяснения и приоритеты — от GigaChat, severity и правила — из SonarQube и Semgrep"
           actions={
             <div className="filters">
               {FILTERS.map((item) => {

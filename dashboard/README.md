@@ -3,7 +3,8 @@
 React-дашборд проекта TechDebtManager. Читает результаты пайплайна во время работы:
 
 - `/data/gigachat_explanations.txt` — объяснения, ранжирование и рекомендации GigaChat;
-- `/data/sonar_full_data.json` — метрики и issues SonarQube.
+- `/data/sonar_full_data.json` — метрики и issues SonarQube (вместе с находками Semgrep);
+- `/data/semgrep_full_data.json` — JSON-отчёт Semgrep: сводка и находки.
 
 В Docker файлы отдаёт nginx из примонтированного `../data` (`nginx.conf`, `location /data/`),
 в dev-режиме — плагин из `vite.config.js`. Пересобирать дашборд после каждого прогона не нужно.

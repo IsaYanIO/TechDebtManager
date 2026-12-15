@@ -45,7 +45,7 @@ export default function Login({ onSuccess }) {
           <span className="brand-mark">TD</span>
           <div>
             <p className="brand-name">TechDebtManager</p>
-            <p className="brand-sub">SonarQube → GigaChat → React</p>
+            <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
           </div>
         </div>
 

@@ -66,7 +66,7 @@ export default function Account({ user, onBack, onLogout }) {
             <span className="brand-mark">TD</span>
             <div>
               <p className="brand-name">TechDebtManager</p>
-              <p className="brand-sub">SonarQube → GigaChat → React</p>
+              <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
             </div>
           </div>
 
