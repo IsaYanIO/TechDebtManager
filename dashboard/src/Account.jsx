@@ -1,12 +1,18 @@
 import { useState } from 'react';
+import { THEMES, applyTheme, getTheme } from './theme';
 
 export default function Account({ user, onBack, onLogout }) {
+  const [theme, setTheme] = useState(getTheme);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  function chooseTheme(id) {
+    setTheme(applyTheme(id));
+  }
 
   async function handleSubmit(event) {
     event.preventDefault();
@@ -74,6 +80,27 @@ export default function Account({ user, onBack, onLogout }) {
           Вы вошли как <b>{user.username}</b>. Здесь можно сменить пароль для входа в
           дашборд.
         </p>
+
+        <div className="theme-block">
+          <p className="theme-title">Тема сайта</p>
+          <div className="theme-switch" role="group" aria-label="Тема сайта">
+            {THEMES.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`theme-option${theme === item.id ? ' active' : ''}`}
+                aria-pressed={theme === item.id}
+                onClick={() => chooseTheme(item.id)}
+              >
+                <span className={`theme-swatch theme-swatch-${item.id}`} aria-hidden="true" />
+                <span className="theme-text">
+                  {item.label}
+                  <span className="theme-hint">{item.hint}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
 
         <form className="account-form" onSubmit={handleSubmit}>
           <label className="account-field">

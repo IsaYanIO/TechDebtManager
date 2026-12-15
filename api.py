@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -71,6 +72,24 @@ PROJECTS_INDEX_PATH = PROJECTS_DIR / "index.json"
 # в списке нельзя. Запись живёт только до успешного удаления из SonarQube.
 PROJECTS_HIDDEN_PATH = PROJECTS_DIR / "hidden.json"
 PROJECTS_HISTORY_LIMIT = 50
+# Цель пилота: Change lead time должен снизиться на 15% и более после внедрения рекомендаций.
+CHANGE_LEAD_TIME_TARGET_PERCENT = -15.0
+COMPARISON_FILENAME = "comparison.json"
+SNAPSHOT_FILENAME = "metrics_snapshot.json"
+# Метрики для сравнения «до/после»: (ключ, группа снимка, направление улучшения).
+COMPARISON_METRICS = (
+    ("issues", "metrics", "down"),
+    ("bugs", "metrics", "down"),
+    ("code_smells", "metrics", "down"),
+    ("vulnerabilities", "metrics", "down"),
+    ("coverage", "metrics", "up"),
+    ("sqale_index", "metrics", "down"),
+    ("duplicated_lines_density", "metrics", "down"),
+    ("open_issues", "repo_metrics", "down"),
+    ("commits_last_90_days", "repo_metrics", "up"),
+    ("active_authors_last_90_days", "repo_metrics", "up"),
+    ("contributors", "repo_metrics", "up"),
+)
 # Ключ проекта вместе с веткой должен оставаться читаемым; длиннее — убираем
 # префикс TechDebtManager из начала названия.
 PROJECT_KEY_MAX = 100
@@ -193,16 +212,166 @@ def new_run_id(directory):
     return run_id
 
 
+def _as_number(value):
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return int(number) if number.is_integer() else round(number, 2)
+
+
+def snapshot_from_sonar_payload(payload, issues_count=None, captured_at=None):
+    """Короткий снимок метрик проверки для сравнения «до/после».
+
+    Change lead time — среднее время от создания PR/MR до слияния (часы)
+    из GitHub/GitLab API; null, если в репозитории нет данных о merge.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    values = {}
+    for item in payload.get("metrics") or []:
+        if isinstance(item, dict) and item.get("key"):
+            values[item["key"]] = item.get("value")
+    repo = payload.get("repo_metrics") if isinstance(payload.get("repo_metrics"), dict) else {}
+    if issues_count is None:
+        issues_count = len(payload.get("issues") or [])
+    pull_requests = repo.get("pull_requests_recent")
+    if pull_requests is None:
+        pull_requests = repo.get("merge_requests_recent")
+    open_pull_requests = repo.get("open_pull_requests_recent")
+    if open_pull_requests is None:
+        open_pull_requests = repo.get("open_merge_requests_recent")
+
+    return {
+        "captured_at": captured_at or now(),
+        "change_lead_time_hours": _as_number(repo.get("avg_merge_hours")),
+        "metrics": {
+            "issues": _as_number(issues_count),
+            "bugs": _as_number(values.get("bugs")),
+            "code_smells": _as_number(values.get("code_smells")),
+            "vulnerabilities": _as_number(values.get("vulnerabilities")),
+            "coverage": _as_number(values.get("coverage")),
+            "sqale_index": _as_number(values.get("sqale_index")),
+            "ncloc": _as_number(values.get("ncloc")),
+            "duplicated_lines_density": _as_number(values.get("duplicated_lines_density")),
+            "alert_status": values.get("alert_status"),
+        },
+        "repo_metrics": {
+            "open_issues": _as_number(repo.get("open_issues")),
+            "commits_last_90_days": _as_number(repo.get("commits_last_90_days")),
+            "active_authors_last_90_days": _as_number(repo.get("active_authors_last_90_days")),
+            "contributors": _as_number(repo.get("contributors")),
+            "pull_requests_recent": _as_number(pull_requests),
+            "open_pull_requests_recent": _as_number(open_pull_requests),
+        },
+    }
+
+
+def snapshot_from_directory(directory, issues_count=None, captured_at=None):
+    try:
+        payload = json.loads(
+            (Path(directory) / pipeline.SONAR_DATA_PATH.name).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    return snapshot_from_sonar_payload(payload, issues_count, captured_at)
+
+
+def snapshot_for_run(directory, run_entry):
+    """Снимок метрик прошлой проверки: из индекса или из её sonar_full_data.json."""
+    if not isinstance(run_entry, dict):
+        return None
+    snapshot = run_entry.get("snapshot")
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("metrics"), dict):
+        return snapshot
+
+    run_id = run_entry.get("run")
+    if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+        return None
+    sonar_file = directory / "runs" / run_id / pipeline.SONAR_DATA_PATH.name
+    try:
+        payload = json.loads(sonar_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return snapshot_from_sonar_payload(
+        payload, run_entry.get("issues"), run_entry.get("scanned_at")
+    )
+
+
+def build_comparison(current_snapshot, previous_snapshot, previous_entry, current_entry):
+    """Сравнение метрик двух последних проверок и цель по Change lead time (−15%)."""
+    changes = []
+    for key, group, direction in COMPARISON_METRICS:
+        before = _as_number((previous_snapshot.get(group) or {}).get(key))
+        after = _as_number((current_snapshot.get(group) or {}).get(key))
+        if before is None and after is None:
+            continue
+        delta = None
+        delta_percent = None
+        if before is not None and after is not None:
+            delta = round(after - before, 2)
+            if before != 0:
+                delta_percent = round((after - before) / abs(before) * 100, 1)
+        changes.append(
+            {
+                "key": key,
+                "before": before,
+                "after": after,
+                "delta": delta,
+                "delta_percent": delta_percent,
+                "direction": direction,
+            }
+        )
+
+    lead_before = _as_number(previous_snapshot.get("change_lead_time_hours"))
+    lead_after = _as_number(current_snapshot.get("change_lead_time_hours"))
+    lead_delta = None
+    lead_delta_percent = None
+    if lead_before is not None and lead_after is not None:
+        lead_delta = round(lead_after - lead_before, 2)
+        if lead_before != 0:
+            lead_delta_percent = round((lead_after - lead_before) / lead_before * 100, 1)
+
+    return {
+        "available": True,
+        "generated_at": now(),
+        "previous": {
+            "run": (previous_entry or {}).get("run"),
+            "scanned_at": (previous_entry or {}).get("scanned_at"),
+        },
+        "current": {
+            "run": (current_entry or {}).get("run"),
+            "scanned_at": (current_entry or {}).get("scanned_at"),
+        },
+        "change_lead_time": {
+            "before": lead_before,
+            "after": lead_after,
+            "delta": lead_delta,
+            "delta_percent": lead_delta_percent,
+            "target_percent": CHANGE_LEAD_TIME_TARGET_PERCENT,
+            "target_met": (
+                lead_delta_percent is not None
+                and lead_delta_percent <= CHANGE_LEAD_TIME_TARGET_PERCENT
+            ),
+        },
+        "metrics": changes,
+    }
+
+
 def save_project_result(project_key, repo, duration_seconds, issues, repo_url=None, branch=None):
     """Сохраняет проверку в data/projects/<проект>/runs/<время> и обновляет индексы."""
     directory = PROJECTS_DIR / safe_dir_name(project_key)
     directory.mkdir(parents=True, exist_ok=True)
 
+    existing_runs = read_project_runs(directory)
     run_id = new_run_id(directory)
     run_dir = directory / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    for source in (pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH):
+    for source in (pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH, pipeline.ROADMAP_PATH):
         if source.exists():
             # Самый свежий результат — рядом с папками проверок, история — в runs/.
             shutil.copy2(source, directory / source.name)
@@ -222,7 +391,26 @@ def save_project_result(project_key, repo, duration_seconds, issues, repo_url=No
         "issues": issues,
     }
 
-    runs = [item for item in read_project_runs(directory) if item.get("run") != run_id]
+    # Снимок метрик этой проверки и сравнение с предыдущей («до/после»).
+    snapshot = snapshot_from_directory(directory, issues, scanned_at)
+    (run_dir / SNAPSHOT_FILENAME).write_text(
+        json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    previous_entry = existing_runs[0] if existing_runs else None
+    previous_snapshot = snapshot_for_run(directory, previous_entry)
+    if previous_entry is not None and previous_snapshot is not None:
+        comparison = build_comparison(snapshot, previous_snapshot, previous_entry, entry)
+    else:
+        comparison = {
+            "available": False,
+            "reason": "Это первая проверка проекта — сравнивать не с чем.",
+        }
+    for target in (run_dir / COMPARISON_FILENAME, directory / COMPARISON_FILENAME):
+        target.write_text(
+            json.dumps(comparison, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    runs = [item for item in existing_runs if item.get("run") != run_id]
     runs.insert(
         0,
         {
@@ -230,6 +418,7 @@ def save_project_result(project_key, repo, duration_seconds, issues, repo_url=No
             "scanned_at": scanned_at,
             "duration_seconds": duration_seconds,
             "issues": issues,
+            "snapshot": snapshot,
         },
     )
     (directory / "index.json").write_text(
@@ -260,7 +449,11 @@ def sync_latest_result():
         name = first.get("directory") or safe_dir_name(first.get("project_key") or "")
         directory = PROJECTS_DIR / name
 
-    for filename in (pipeline.SONAR_DATA_PATH.name, pipeline.GIGACHAT_REPORT_PATH.name):
+    for filename in (
+        pipeline.SONAR_DATA_PATH.name,
+        pipeline.GIGACHAT_REPORT_PATH.name,
+        pipeline.ROADMAP_PATH.name,
+    ):
         target = pipeline.DATA_DIR / filename
         source = (directory / filename) if directory is not None else None
         if source is not None and source.is_file():
@@ -505,9 +698,23 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             pipeline.explain_and_rank_with_gigachat(
                 pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH, credentials, model
             )
+            update_job(
+                job_id,
+                stage="planning",
+                message="GigaChat оценивает риски и строит roadmap",
+            )
+            pipeline.prioritize_and_build_roadmap(
+                pipeline.SONAR_DATA_PATH, pipeline.ROADMAP_PATH, credentials, model
+            )
         else:
             pipeline.GIGACHAT_REPORT_PATH.write_text(
                 "SonarQube не нашёл проблем в проекте.\n", encoding="utf-8"
+            )
+            pipeline.persist_roadmap(
+                [],
+                {"summary": "Проблем не найдено.", "phases": []},
+                pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL),
+                "empty",
             )
 
         duration_seconds = int(round(time.monotonic() - started))

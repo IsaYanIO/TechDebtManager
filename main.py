@@ -23,6 +23,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -46,6 +47,7 @@ SONAR_COMPOSE_FILE = BASE_DIR / "docker-compose.yml"  # сервис sonarqube �
 
 SONAR_DATA_PATH = DATA_DIR / "sonar_full_data.json"
 GIGACHAT_REPORT_PATH = DATA_DIR / "gigachat_explanations.txt"
+ROADMAP_PATH = DATA_DIR / "roadmap.json"
 
 DEFAULT_PROJECT_KEY = "TechDebtManager"
 DEFAULT_SONAR_URL = "http://localhost:9000"
@@ -93,8 +95,23 @@ def require_requests():
 # 1. Копирование кода из GitHub/GitLab
 # ---------------------------------------------------------------------------
 
+def normalize_repo_url(repo_url):
+    """Приводит ссылку к виду https://host/путь.
+
+    Понимает ссылку без схемы (gitlab.com/group/repo) и SSH-адрес
+    (git@gitlab.com:group/repo.git).
+    """
+    cleaned = (repo_url or "").strip()
+    ssh = re.match(r"^(?:ssh://)?git@([^:/]+)[:/](.+)$", cleaned)
+    if ssh:
+        cleaned = f"https://{ssh.group(1)}/{ssh.group(2)}"
+    elif cleaned and "://" not in cleaned:
+        cleaned = f"https://{cleaned}"
+    return cleaned.rstrip("/")
+
+
 def parse_repo_url(repo_url):
-    cleaned = repo_url.strip().rstrip("/")
+    cleaned = normalize_repo_url(repo_url)
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
 
@@ -105,11 +122,19 @@ def parse_repo_url(repo_url):
             "Ожидается https://github.com/owner/repo или https://gitlab.com/owner/repo"
         )
 
+    host = parsed.netloc.lower()
     parts = [part for part in parsed.path.split("/") if part]
+    # GitLab добавляет к ссылкам на файлы и ветки раздел /-/... — отрезаем его.
+    if "-" in parts:
+        parts = parts[: parts.index("-")]
     if len(parts) < 2:
         raise PipelineError(f"В ссылке нет владельца и репозитория: {repo_url!r}")
 
-    return parsed.netloc.lower(), parts[0], parts[1]
+    # В GitLab (в том числе своём) репозиторий может лежать в подгруппе:
+    # group/subgroup/repo. У GitHub путь всегда owner/repo.
+    if "github" in host and "gitlab" not in host:
+        return host, parts[0], parts[1]
+    return host, "/".join(parts[:-1]), parts[-1]
 
 
 def branch_candidates_from_url(repo_url):
@@ -119,13 +144,15 @@ def branch_candidates_from_url(repo_url):
     варианты от самого длинного к самому короткому: рабочий проверит клон.
     """
     try:
-        parsed = urlparse(repo_url.strip().rstrip("/"))
+        parsed = urlparse(normalize_repo_url(repo_url))
     except ValueError:
         return []
     parts = [part for part in parsed.path.split("/") if part]
     if "tree" not in parts:
         return []
     tail = parts[parts.index("tree") + 1 :]
+    if "-" in tail:
+        tail = tail[: tail.index("-")]
     return ["/".join(tail[:size]) for size in range(len(tail), 0, -1)]
 
 
@@ -347,6 +374,159 @@ def apply_last_commit_date(metrics, source=None, repo_url="", branch=None, token
     return True
 
 
+# ---------------------------------------------------------------------------
+# 1.1 Метрики репозитория через GitHub/GitLab API
+# ---------------------------------------------------------------------------
+
+def _average_merge_hours(requests_list):
+    """Среднее время от создания запроса на слияние до merge, в часах."""
+    durations = []
+    for item in requests_list or []:
+        created = iso_to_timestamp(item.get("created_at"))
+        merged = iso_to_timestamp(item.get("merged_at") or item.get("merged_date"))
+        if created is not None and merged is not None and merged >= created:
+            durations.append((merged - created) / 3600)
+    if not durations:
+        return None
+    return round(sum(durations) / len(durations), 1)
+
+
+def collect_repo_metrics(repo_url, branch=None, token=""):
+    """Собирает метрики активности репозитория из GitHub/GitLab API.
+
+    Ошибки сети и API не прерывают проверку: возвращается то, что удалось
+    получить, или пустой словарь.
+    """
+    if requests is None:
+        return {}
+    try:
+        host, owner, repo = parse_repo_url(repo_url)
+    except PipelineError:
+        return {}
+
+    token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+    headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
+    is_github = "github" in host and "gitlab" not in host
+    since_iso = (datetime.now(timezone.utc) - timedelta(days=90)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+    def get_json(url, params=None):
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=30)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError):
+            return None
+
+    if is_github:
+        api = "https://api.github.com"
+        if token:
+            headers["Authorization"] = f"token {token}"
+        info = get_json(f"{api}/repos/{owner}/{repo}")
+        if not isinstance(info, dict):
+            log(f"⚠️  GitHub API не отдал метрики для {owner}/{repo}")
+            return {}
+
+        commit_params = {"since": since_iso, "per_page": 100}
+        if branch:
+            commit_params["sha"] = branch
+        commits = get_json(f"{api}/repos/{owner}/{repo}/commits", commit_params) or []
+        contributors = get_json(
+            f"{api}/repos/{owner}/{repo}/contributors", {"per_page": 100}
+        ) or []
+        pulls = get_json(
+            f"{api}/repos/{owner}/{repo}/pulls",
+            {"state": "all", "per_page": 100, "sort": "updated", "direction": "desc"},
+        ) or []
+
+        authors = {
+            ((item.get("author") or {}).get("login") or (item.get("commit") or {}).get("author", {}).get("email") or item.get("sha"))
+            for item in commits
+            if isinstance(item, dict)
+        }
+        metrics = {
+            "provider": "github",
+            "repo": f"{owner}/{repo}",
+            "default_branch": info.get("default_branch"),
+            "stars": info.get("stargazers_count"),
+            "forks": info.get("forks_count"),
+            "open_issues": info.get("open_issues_count"),
+            "language": info.get("language"),
+            "created_at": info.get("created_at"),
+            "pushed_at": info.get("pushed_at"),
+            "commits_last_90_days": len(commits),
+            "active_authors_last_90_days": len(authors),
+            "contributors": len(contributors),
+            "pull_requests_recent": len(pulls),
+            "open_pull_requests_recent": sum(1 for item in pulls if isinstance(item, dict) and item.get("state") == "open"),
+            "avg_merge_hours": _average_merge_hours(pulls),
+        }
+    else:
+        api = f"https://{host}/api/v4"
+        if token:
+            headers["PRIVATE-TOKEN"] = token
+        project = quote(f"{owner}/{repo}", safe="")
+        info = get_json(f"{api}/projects/{project}")
+        if not isinstance(info, dict):
+            log(f"⚠️  GitLab API не отдал метрики для {owner}/{repo}")
+            return {}
+
+        commit_params = {"since": since_iso, "per_page": 100}
+        if branch:
+            commit_params["ref_name"] = branch
+        commits = get_json(f"{api}/projects/{project}/repository/commits", commit_params) or []
+        contributors = get_json(
+            f"{api}/projects/{project}/repository/contributors", {"per_page": 100}
+        ) or []
+        merges = get_json(
+            f"{api}/projects/{project}/merge_requests",
+            {"state": "merged", "per_page": 100, "order_by": "updated_at"},
+        ) or []
+        opened = get_json(
+            f"{api}/projects/{project}/merge_requests",
+            {"state": "opened", "per_page": 100},
+        ) or []
+        issue_stats = get_json(f"{api}/projects/{project}/issues_statistics") or {}
+        open_issues = (
+            ((issue_stats.get("statistics") or {}).get("counts") or {}).get("opened")
+            if isinstance(issue_stats, dict)
+            else None
+        ) or info.get("open_issues_count")
+
+        authors = {
+            item.get("author_name") or item.get("author_email") or item.get("id")
+            for item in commits
+            if isinstance(item, dict)
+        }
+        metrics = {
+            "provider": "gitlab",
+            "repo": f"{owner}/{repo}",
+            "default_branch": info.get("default_branch"),
+            "stars": info.get("star_count"),
+            "forks": info.get("forks_count"),
+            "open_issues": open_issues,
+            "language": None,
+            "created_at": info.get("created_at"),
+            "pushed_at": info.get("last_activity_at"),
+            "commits_last_90_days": len(commits),
+            "active_authors_last_90_days": len(authors),
+            "contributors": len(contributors),
+            "merge_requests_recent": len(merges),
+            "open_merge_requests_recent": len(opened),
+            "avg_merge_hours": _average_merge_hours(merges),
+        }
+
+    metrics["fetched_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log(
+        f"📊 Метрики {metrics['provider']} API: коммитов за 90 дней — "
+        f"{metrics.get('commits_last_90_days')}, авторов — "
+        f"{metrics.get('active_authors_last_90_days')}, участников — "
+        f"{metrics.get('contributors')}"
+    )
+    return metrics
+
+
 def download_archive(host, owner, repo, branch, token, dest):
     require_requests()
     headers = {"User-Agent": "TechDebtManager"}
@@ -517,6 +697,7 @@ def collect_sonar_data(
     repo_url="",
     branch=None,
     token="",
+    repo_metrics=None,
 ):
     """Собирает все метрики и открытые issues проекта в один JSON-файл."""
     log("🔎 Сбор метрик SonarQube...")
@@ -541,6 +722,10 @@ def collect_sonar_data(
     # Дату последнего коммита SonarQube не может дать без SCM — берём из репозитория.
     apply_last_commit_date(metrics, source, repo_url, branch, token)
 
+    # Метрики активности репозитория из GitHub/GitLab API (необязательные).
+    if repo_metrics is None and repo_url:
+        repo_metrics = collect_repo_metrics(repo_url, branch, token)
+
     issues = get_project_issues(project_key, sonar_url, sonar_token)
 
     payload = {
@@ -549,6 +734,7 @@ def collect_sonar_data(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "metrics": metrics,
         "issues": issues,
+        "repo_metrics": repo_metrics or {},
     }
 
     output_path = Path(output_path)
@@ -1224,6 +1410,410 @@ def explain_and_rank_with_gigachat(
 
 
 # ---------------------------------------------------------------------------
+# 3.1 Приоритизация (риск × бизнес-критичность) и roadmap через GigaChat API
+# ---------------------------------------------------------------------------
+
+SEVERITY_RISK = {
+    "BLOCKER": 10,
+    "CRITICAL": 9,
+    "MAJOR": 7,
+    "MINOR": 4,
+    "INFO": 2,
+}
+TYPE_RISK_BONUS = {"VULNERABILITY": 1, "BUG": 1}
+
+
+def issue_rows(data):
+    """Проблемы из данных SonarQube в едином виде для промптов и разбора."""
+    rows = []
+    for index, issue in enumerate((data.get("issues") or [])[:MAX_ISSUES], start=1):
+        component = str(issue.get("component", "?")).split(":")[-1]
+        rows.append(
+            {
+                "n": index,
+                "type": str(issue.get("type", "ISSUE")),
+                "file": component,
+                "line": issue.get("line"),
+                "severity": str(issue.get("severity", "UNKNOWN")),
+                "message": issue.get("message", "Без описания"),
+                "rule": issue.get("rule", "?"),
+                "effort": issue.get("effort") or "неизвестно",
+            }
+        )
+    return rows
+
+
+def repo_metrics_lines(repo_metrics):
+    """Строки с метриками GitHub/GitLab API для промпта."""
+    metrics = repo_metrics or {}
+    if not metrics:
+        return "- метрики репозитория недоступны"
+    pairs = [
+        ("провайдер", metrics.get("provider")),
+        ("звёзд", metrics.get("stars")),
+        ("форков", metrics.get("forks")),
+        ("открытых issues", metrics.get("open_issues")),
+        ("коммитов за 90 дней", metrics.get("commits_last_90_days")),
+        ("активных авторов за 90 дней", metrics.get("active_authors_last_90_days")),
+        ("участников", metrics.get("contributors")),
+        ("недавних pull/merge requests", metrics.get("pull_requests_recent") or metrics.get("merge_requests_recent")),
+        ("открытых pull/merge requests", metrics.get("open_pull_requests_recent") or metrics.get("open_merge_requests_recent")),
+        ("среднее время до merge, ч", metrics.get("avg_merge_hours")),
+        ("последняя активность", metrics.get("pushed_at")),
+    ]
+    lines = [f"- {name}: {value}" for name, value in pairs if value is not None]
+    return "\n".join(lines) if lines else "- метрики репозитория недоступны"
+
+
+def build_prioritization_prompt(data):
+    """Промпт для GigaChat: приоритет проблем и roadmap модернизации в JSON."""
+    metrics = {metric.get("key"): metric.get("value") for metric in data.get("metrics", [])}
+
+    def metric(key, fallback="нет данных"):
+        value = metrics.get(key)
+        return fallback if value in (None, "") else value
+
+    rows = issue_rows(data)
+    if not rows:
+        raise PipelineError("В данных SonarQube нет проблем — приоритизировать нечего.")
+
+    issue_lines = []
+    for row in rows:
+        line = f"{row['line']}" if row["line"] is not None else "?"
+        issue_lines.append(
+            f"#{row['n']} [{row['severity']}] {row['type']} в {row['file']}:{line} — "
+            f"{row['message']} (правило: {row['rule']}, трудозатраты: {row['effort']})"
+        )
+    truncated = ""
+    issues = data.get("issues") or []
+    if len(issues) > MAX_ISSUES:
+        truncated = f"\n(показаны первые {MAX_ISSUES} из {len(issues)} проблем)"
+
+    project_key = data.get("project_key", DEFAULT_PROJECT_KEY)
+    repo_lines = repo_metrics_lines(data.get("repo_metrics"))
+
+    return f"""Ты — техлид, который строит план модернизации по техническому долгу.
+Проект «{project_key}».
+
+Метрики SonarQube:
+- строк кода (ncloc): {metric("ncloc")}
+- багов: {metric("bugs")}
+- уязвимостей: {metric("vulnerabilities")}
+- код-смеллов: {metric("code_smells")}
+- покрытие тестами: {metric("coverage")} %
+- технический долг: {metric("sqale_index")} минут
+- дублирование: {metric("duplicated_lines_density")} %
+
+Метрики репозитория из GitHub/GitLab API:
+{repo_lines}
+
+Проблемы:
+{chr(10).join(issue_lines)}{truncated}
+
+Задачи:
+1. Оцени каждую проблему по двум шкалам от 1 до 10:
+   - technical_risk — технический риск: severity, тип, влияние на надёжность и безопасность, трудозатраты;
+   - business_criticality — бизнес-критичность: важность файла, активность проекта (частота
+     коммитов, число участников, число открытых issues и запросов на слияние), риск для пользователей.
+2. Посчитай приоритет по формуле: score = technical_risk * business_criticality (от 1 до 100).
+   Уровень: score >= 70 — critical, 45–69 — high, 25–44 — medium, меньше 25 — low.
+3. Отсортируй проблемы по score от большего к меньшему.
+4. Составь roadmap модернизации из 3–5 фаз: сначала критичные и быстрые победы, потом крупный рефакторинг.
+   Для каждого пункта фазы укажи конкретное действие, файл, строку, трудозатраты и ожидаемый эффект.
+
+Ответ строго в виде JSON без пояснений и без markdown:
+{{
+  "prioritization": [
+    {{"n": <номер проблемы>, "type": "<ТИП>", "file": "<файл>", "line": <строка>,
+      "title": "<краткое название>", "technical_risk": <1-10>, "business_criticality": <1-10>,
+      "score": <number>, "level": "critical|high|medium|low", "reason": "<почему такой приоритет>"}}
+  ],
+  "roadmap": {{
+    "summary": "<короткий итог плана>",
+    "phases": [
+      {{"name": "<название фазы>", "period": "<срок>", "goal": "<цель фазы>",
+        "items": [{{"action": "<что сделать>", "file": "<файл>", "line": <строка>,
+                   "priority": "critical|high|medium|low", "effort": "<часы или дни>", "effect": "<эффект>"}}]}}
+    ]
+  }}
+}}
+Значения ТИП, файл и строку бери ровно такими, как в списке проблем."""
+
+
+def extract_json_object(text):
+    """Достаёт JSON-объект из ответа GigaChat (может быть в ```json)."""
+    if not text:
+        return None
+    cleaned = str(text).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        value = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def clamp_int(value, low=1, high=10, default=5):
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
+def level_from_score(score):
+    if score >= 70:
+        return "critical"
+    if score >= 45:
+        return "high"
+    if score >= 25:
+        return "medium"
+    return "low"
+
+
+def normalize_level(value, score):
+    text = str(value or "").strip().lower()
+    mapping = {
+        "critical": "critical", "критично": "critical", "критическая": "critical", "критичный": "critical",
+        "high": "high", "высоко": "high", "высокая": "high", "высокий": "high",
+        "medium": "medium", "средне": "medium", "средняя": "medium", "средний": "medium",
+        "low": "low", "низко": "low", "низкая": "low", "низкий": "low",
+    }
+    return mapping.get(text) or level_from_score(score)
+
+
+def fallback_prioritization(data):
+    """Правила на случай, если GigaChat не вернул корректный JSON."""
+    repo = data.get("repo_metrics") or {}
+    commits = repo.get("commits_last_90_days") or 0
+    authors = repo.get("active_authors_last_90_days") or 0
+    open_issues = repo.get("open_issues") or 0
+
+    business = 5
+    if commits >= 50:
+        business += 2
+    elif commits >= 10:
+        business += 1
+    if authors >= 10:
+        business += 1
+    if open_issues >= 100:
+        business += 2
+    elif open_issues >= 20:
+        business += 1
+    business = clamp_int(business)
+
+    rows = []
+    for row in issue_rows(data):
+        risk = SEVERITY_RISK.get(row["severity"].upper(), 5) + TYPE_RISK_BONUS.get(row["type"].upper(), 0)
+        risk = clamp_int(risk)
+        score = risk * business
+        rows.append(
+            {
+                "type": row["type"],
+                "file": row["file"],
+                "line": row["line"],
+                "title": f"{row['type']} в {row['file']}:{row['line'] or '?'}",
+                "severity": row["severity"],
+                "message": row["message"],
+                "effort": row["effort"],
+                "technical_risk": risk,
+                "business_criticality": business,
+                "score": score,
+                "level": level_from_score(score),
+                "reason": f"Severity {row['severity']}, тип {row['type']}; активность проекта за 90 дней: "
+                          f"{commits} коммитов, {authors} авторов, {open_issues} открытых issues.",
+            }
+        )
+    rows.sort(key=lambda item: item["score"], reverse=True)
+    for index, item in enumerate(rows, start=1):
+        item["rank"] = index
+    return rows
+
+
+def normalize_prioritization(payload, data):
+    """Приводит ответ GigaChat к единому списку проблем с оценками."""
+    source_rows = {row["n"]: row for row in issue_rows(data)}
+    raw_items = (payload or {}).get("prioritization")
+    items = []
+    if isinstance(raw_items, list):
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                number = int(raw.get("n"))
+            except (TypeError, ValueError):
+                number = None
+            origin = source_rows.get(number) or {}
+            risk = clamp_int(raw.get("technical_risk"))
+            business = clamp_int(raw.get("business_criticality"))
+            score = risk * business
+            items.append(
+                {
+                    "type": str(raw.get("type") or origin.get("type") or "ISSUE"),
+                    "file": str(raw.get("file") or origin.get("file") or ""),
+                    "line": raw.get("line") if raw.get("line") is not None else origin.get("line"),
+                    "title": str(raw.get("title") or f"{origin.get('type', 'Проблема')} в {origin.get('file', '')}:{origin.get('line') or '?'}"),
+                    "severity": origin.get("severity", "UNKNOWN"),
+                    "message": origin.get("message", ""),
+                    "effort": origin.get("effort", "неизвестно"),
+                    "technical_risk": risk,
+                    "business_criticality": business,
+                    "score": score,
+                    "level": normalize_level(raw.get("level"), score),
+                    "reason": str(raw.get("reason") or ""),
+                }
+            )
+    if not items:
+        return fallback_prioritization(data)
+    items.sort(key=lambda item: item["score"], reverse=True)
+    for index, item in enumerate(items, start=1):
+        item["rank"] = index
+    return items
+
+
+def fallback_roadmap(prioritization):
+    """План по умолчанию: разбивает приоритетные проблемы на три фазы."""
+    if not prioritization:
+        return {"summary": "Проблем не найдено — roadmap не нужен.", "phases": []}
+
+    total = len(prioritization)
+    first = max(1, round(total * 0.3))
+    second = max(first + 1, round(total * 0.7))
+    cuts = [
+        ("Ближайшие 2 недели", "0–2 недели", "Снять самые критичные риски и быстрые победы", prioritization[:first]),
+        ("Следующий месяц", "2–6 недель", "Исправить оставшиеся высокие и средние риски", prioritization[first:second]),
+        ("Следующий квартал", "1–3 месяца", "Плановый рефакторинг и профилактика долга", prioritization[second:]),
+    ]
+    phases = []
+    for name, period, goal, items in cuts:
+        if not items:
+            continue
+        phases.append(
+            {
+                "name": name,
+                "period": period,
+                "goal": goal,
+                "items": [
+                    {
+                        "action": f"Исправить: {item.get('title')}",
+                        "file": item.get("file", ""),
+                        "line": item.get("line"),
+                        "priority": item.get("level", "medium"),
+                        "effort": item.get("effort") or "неизвестно",
+                        "effect": item.get("reason") or "Снижение технического риска",
+                    }
+                    for item in items
+                ],
+            }
+        )
+    return {
+        "summary": "План составлен по оценке риск × бизнес-критичность.",
+        "phases": phases,
+    }
+
+
+def normalize_roadmap(payload, prioritization):
+    """Приводит roadmap из ответа GigaChat к единому виду."""
+    raw = (payload or {}).get("roadmap")
+    if not isinstance(raw, dict):
+        return fallback_roadmap(prioritization)
+
+    phases = []
+    for phase in raw.get("phases") or []:
+        if not isinstance(phase, dict):
+            continue
+        items = []
+        for item in phase.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            action = str(item.get("action") or item.get("title") or "").strip()
+            if not action:
+                continue
+            items.append(
+                {
+                    "action": action,
+                    "file": str(item.get("file") or ""),
+                    "line": item.get("line"),
+                    "priority": normalize_level(item.get("priority"), 50),
+                    "effort": str(item.get("effort") or "неизвестно"),
+                    "effect": str(item.get("effect") or ""),
+                }
+            )
+        name = str(phase.get("name") or "").strip()
+        if not name and not items:
+            continue
+        phases.append(
+            {
+                "name": name or f"Фаза {len(phases) + 1}",
+                "period": str(phase.get("period") or ""),
+                "goal": str(phase.get("goal") or ""),
+                "items": items,
+            }
+        )
+    if not phases:
+        return fallback_roadmap(prioritization)
+    return {"summary": str(raw.get("summary") or ""), "phases": phases}
+
+
+def persist_roadmap(prioritization, roadmap, model="", source="gigachat", output_path=ROADMAP_PATH):
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "model": model,
+        "source": source,
+        "prioritization": prioritization,
+        "roadmap": roadmap,
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
+def prioritize_and_build_roadmap(
+    sonar_data_path=SONAR_DATA_PATH,
+    output_path=ROADMAP_PATH,
+    credentials="",
+    model=DEFAULT_GIGACHAT_MODEL,
+):
+    """GigaChat оценивает проблемы (риск × бизнес-критичность) и строит roadmap."""
+    data = load_sonar_data(sonar_data_path)
+    if not (data.get("issues") or []):
+        return persist_roadmap([], {"summary": "Проблем не найдено.", "phases": []}, model, "empty", output_path)
+
+    source = "gigachat"
+    parsed = None
+    if not credentials:
+        log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты и roadmap считаются по правилам")
+        source = "rules"
+    else:
+        prompt = build_prioritization_prompt(data)
+        try:
+            log(f"🧭 GigaChat оценивает приоритеты и строит roadmap ({model})...")
+            answer = ask_gigachat(prompt, credentials, model)
+            parsed = extract_json_object(answer)
+            if parsed is None:
+                log("⚠️  GigaChat вернул не JSON — приоритеты и roadmap считаются по правилам")
+                source = "rules"
+        except PipelineError as exc:
+            log(f"⚠️  {exc} — приоритеты и roadmap считаются по правилам")
+            source = "rules"
+
+    prioritization = normalize_prioritization(parsed, data)
+    roadmap = normalize_roadmap(parsed, prioritization)
+    payload = persist_roadmap(prioritization, roadmap, model, source, output_path)
+    log(
+        f"✅ Приоритизация и roadmap сохранены: {output_path} "
+        f"(проблем: {len(prioritization)}, фаз: {len(roadmap.get('phases') or [])}, источник: {source})"
+    )
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # 4. CLI
 # ---------------------------------------------------------------------------
 
@@ -1322,6 +1912,10 @@ def cmd_explain(args):
             "Не задан GIGACHAT_CREDENTIALS. Добавьте ключ в .env (см. .env.example)."
         )
     explain_and_rank_with_gigachat(args.input, args.output, credentials, args.model)
+    try:
+        prioritize_and_build_roadmap(args.input, ROADMAP_PATH, credentials, args.model)
+    except PipelineError as exc:
+        log(f"⚠️  Roadmap не построен: {exc}")
 
 
 def cmd_all(args):
@@ -1341,6 +1935,10 @@ def cmd_all(args):
             "Данные SonarQube собраны, но GIGACHAT_CREDENTIALS не задан — добавьте ключ в .env."
         )
     explain_and_rank_with_gigachat(SONAR_DATA_PATH, GIGACHAT_REPORT_PATH, credentials, args.model)
+    try:
+        prioritize_and_build_roadmap(SONAR_DATA_PATH, ROADMAP_PATH, credentials, args.model)
+    except PipelineError as exc:
+        log(f"⚠️  Roadmap не построен: {exc}")
     log("🎉 Пайплайн завершён. Обновите дашборд: cd dashboard && npm run dev")
 
 

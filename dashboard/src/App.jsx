@@ -4,6 +4,7 @@ import CheckDialog from './CheckDialog';
 import Login from './Login';
 import Account from './Account';
 import './App.css';
+import './theme-dark.css';
 
 // В Docker файлы отдаёт nginx (alias /srv/data), в dev-режиме — плагин из vite.config.js
 const DATA_BASE = '/data';
@@ -84,20 +85,42 @@ async function prepareProject(project) {
 }
 
 async function loadPipelineData(directory, { withReport = true } = {}) {
-  const [reportResponse, sonarResponse] = await Promise.all([
+  const [reportResponse, sonarResponse, roadmapResponse, comparisonResponse] = await Promise.all([
     withReport
       ? fetchPipelineFile(directory, 'gigachat_explanations.txt', { optional: true })
       : null,
     fetchPipelineFile(directory, 'sonar_full_data.json', { optional: true }),
+    fetchPipelineFile(directory, 'roadmap.json', { optional: true }),
+    fetchPipelineFile(directory, 'comparison.json', { optional: true }),
   ]);
 
   if (!sonarResponse) {
     throw new Error('sonar_full_data.json: HTTP 404');
   }
 
+  let roadmap = null;
+  if (roadmapResponse) {
+    try {
+      roadmap = await roadmapResponse.json();
+    } catch {
+      roadmap = null;
+    }
+  }
+
+  let comparison = null;
+  if (comparisonResponse) {
+    try {
+      comparison = await comparisonResponse.json();
+    } catch {
+      comparison = null;
+    }
+  }
+
   return {
     report: reportResponse ? parseGigachatReport(await reportResponse.text()) : null,
     sonar: await sonarResponse.json(),
+    roadmap,
+    comparison,
   };
 }
 
@@ -120,6 +143,74 @@ function formatDateTime(timestamp) {
   return new Intl.DateTimeFormat('ru-RU', {
     day: 'numeric',
     month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+const COMPARISON_LABELS = {
+  issues: 'Проблем SonarQube',
+  bugs: 'Баги',
+  code_smells: 'Код-смеллы',
+  vulnerabilities: 'Уязвимости',
+  coverage: 'Покрытие тестами',
+  sqale_index: 'Технический долг',
+  duplicated_lines_density: 'Дублирование кода',
+  open_issues: 'Открытые issues репозитория',
+  commits_last_90_days: 'Коммиты за 90 дней',
+  active_authors_last_90_days: 'Активные авторы',
+  contributors: 'Участники',
+};
+
+function comparisonSuffix(key) {
+  if (key === 'coverage' || key === 'duplicated_lines_density') return '%';
+  if (key === 'sqale_index') return ' мин';
+  return '';
+}
+
+function formatComparisonValue(value, key) {
+  if (value === null || value === undefined) return '—';
+  const number = Number(value);
+  const text = Number.isFinite(number)
+    ? new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(number)
+    : String(value);
+  return `${text}${comparisonSuffix(key)}`;
+}
+
+function formatPercent(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '—';
+  const sign = number > 0 ? '+' : '';
+  return `${sign}${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 }).format(number)}%`;
+}
+
+function formatComparisonDelta(item) {
+  if (item.delta === null || item.delta === undefined) return '—';
+  const delta = Number(item.delta);
+  if (!Number.isFinite(delta)) return '—';
+  const sign = delta > 0 ? '+' : '';
+  const deltaText = `${sign}${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(delta)}${comparisonSuffix(item.key)}`;
+  if (item.delta_percent === null || item.delta_percent === undefined) return deltaText;
+  return `${deltaText} (${formatPercent(item.delta_percent)})`;
+}
+
+function comparisonDeltaClass(item) {
+  const delta = Number(item.delta);
+  if (!Number.isFinite(delta) || delta === 0) return 'same';
+  const improved = item.direction === 'up' ? delta > 0 : delta < 0;
+  return improved ? 'better' : 'worse';
+}
+
+function formatDateTimeFull(timestamp) {
+  if (!timestamp) return null;
+
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+
+  return new Intl.DateTimeFormat('ru-RU', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   }).format(date);
@@ -422,6 +513,15 @@ function App() {
 
   const report = data?.report ?? null;
   const sonar = data?.sonar ?? null;
+  const roadmapData = data?.roadmap ?? null;
+  const repoMetrics = sonar?.repo_metrics ?? null;
+  const comparisonData = data?.comparison ?? null;
+  const leadComparison = comparisonData?.available ? comparisonData.change_lead_time ?? null : null;
+  const leadHasBoth =
+    leadComparison != null &&
+    leadComparison.before != null &&
+    leadComparison.after != null &&
+    leadComparison.delta_percent != null;
 
   const metrics = useMemo(
     () =>
@@ -452,7 +552,10 @@ function App() {
   if (!authChecked) {
     return (
       <div className="page">
-        <div className="empty">Проверяю вход…</div>
+        <div className="empty empty-loading">
+          <span className="loader-ring" aria-hidden="true" />
+          Проверяю вход…
+        </div>
       </div>
     );
   }
@@ -486,7 +589,10 @@ function App() {
       </button>
     </div>
   ) : !data && !historyEmpty ? (
-    <div className="empty">Загружаю данные пайплайна…</div>
+    <div className="empty empty-loading">
+      <span className="loader-ring" aria-hidden="true" />
+      Загружаю данные пайплайна…
+    </div>
   ) : null;
 
   const visibleFindings =
@@ -704,6 +810,203 @@ function App() {
 
       {data && (
         <>
+          {roadmapData?.prioritization?.length > 0 && (
+            <CollapsibleSection
+              title="Приоритизация"
+              subtitle={`GigaChat: технический риск × бизнес-критичность, итог 1–100${roadmapData.source === 'rules' ? ' · запасные правила' : ''}`}
+            >
+              <div className="priority-list">
+                {roadmapData.prioritization.map((item) => (
+                  <article
+                    className="priority-row"
+                    key={`${item.rank}-${item.file}-${item.line}`}
+                  >
+                    <div className="rank">{item.rank}</div>
+                    <div className="card-content">
+                      <div className="card-head">
+                        <span className={`pill priority-${item.level}`}>
+                          {LEVELS[item.level]?.label ?? item.level}
+                        </span>
+                        <span className="location">
+                          {item.file}
+                          {item.line ? <b>:{item.line}</b> : null}
+                        </span>
+                        {item.severity && <span className="pill">{item.severity}</span>}
+                      </div>
+                      <p className="finding-text">{item.title}</p>
+                      <div className="score-row">
+                        <span>Риск: <b>{item.technical_risk}</b>/10</span>
+                        <span>Бизнес-критичность: <b>{item.business_criticality}</b>/10</span>
+                        <span>Приоритет: <b>{item.score}</b>/100</span>
+                      </div>
+                      {item.reason && (
+                        <p className="label">
+                          <span>Почему такой приоритет.</span> {item.reason}
+                        </p>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </CollapsibleSection>
+          )}
+
+          {roadmapData?.roadmap?.phases?.length > 0 && (
+            <CollapsibleSection
+              title="Roadmap модернизации"
+              subtitle="План работ от GigaChat: порядок, сроки и ожидаемый эффект"
+            >
+              {roadmapData.roadmap.summary && (
+                <p className="roadmap-summary">{roadmapData.roadmap.summary}</p>
+              )}
+              <div className="roadmap">
+                {roadmapData.roadmap.phases.map((phase, phaseIndex) => (
+                  <article className="roadmap-phase" key={`${phase.name}-${phaseIndex}`}>
+                    <div className="roadmap-phase-head">
+                      <h3>{phase.name}</h3>
+                      {phase.period && <span className="pill">{phase.period}</span>}
+                    </div>
+                    {phase.goal && <p className="roadmap-goal">{phase.goal}</p>}
+                    <ul className="roadmap-items">
+                      {(phase.items || []).map((item, itemIndex) => (
+                        <li key={itemIndex}>
+                          <div className="roadmap-item-head">
+                            <span className={`pill priority-${item.priority}`}>
+                              {LEVELS[item.priority]?.label ?? item.priority}
+                            </span>
+                            <b>{item.action}</b>
+                          </div>
+                          {(item.file || item.effort) && (
+                            <p className="roadmap-meta">
+                              {item.file}
+                              {item.line ? `:${item.line}` : ''}
+                              {item.effort && item.effort !== 'неизвестно'
+                                ? ` · трудозатраты: ${item.effort}`
+                                : ''}
+                            </p>
+                          )}
+                          {item.effect && <p className="roadmap-effect">{item.effect}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  </article>
+                ))}
+              </div>
+            </CollapsibleSection>
+          )}
+
+          {repoMetrics && Object.keys(repoMetrics).length > 0 && (
+            <CollapsibleSection
+              title="Метрики репозитория"
+              subtitle={`Источник — ${repoMetrics.provider === 'gitlab' ? 'GitLab' : 'GitHub'} API${repoMetrics.fetched_at ? `, получены ${formatDateTime(repoMetrics.fetched_at) ?? repoMetrics.fetched_at}` : ''}`}
+            >
+              <div className="repo-metrics">
+                {[
+                  ['Звёзды', repoMetrics.stars],
+                  ['Форки', repoMetrics.forks],
+                  ['Открытые issues', repoMetrics.open_issues],
+                  ['Коммиты за 90 дней', repoMetrics.commits_last_90_days],
+                  ['Активные авторы', repoMetrics.active_authors_last_90_days],
+                  ['Участники', repoMetrics.contributors],
+                  [
+                    'Среднее время до merge',
+                    repoMetrics.avg_merge_hours === null || repoMetrics.avg_merge_hours === undefined
+                      ? null
+                      : `${repoMetrics.avg_merge_hours} ч`,
+                  ],
+                  ['Последняя активность', formatDateTimeFull(repoMetrics.pushed_at)],
+                ]
+                  .filter(([, value]) => value !== null && value !== undefined && value !== '')
+                  .map(([label, value]) => (
+                    <div className="repo-metric" key={label}>
+                      <span>{label}</span>
+                      <b>
+                        {typeof value === 'number'
+                          ? new Intl.NumberFormat('ru-RU').format(value)
+                          : value}
+                      </b>
+                    </div>
+                  ))}
+              </div>
+            </CollapsibleSection>
+          )}
+
+          {comparisonData?.available && (
+            <CollapsibleSection
+              title="Сравнение «до/после»"
+              subtitle={`Предыдущая проверка ${formatDateTime(comparisonData.previous?.scanned_at) ?? '—'} → текущая ${formatDateTime(comparisonData.current?.scanned_at) ?? '—'}`}
+            >
+              {leadComparison && (
+                <div className={`lead-compare${leadComparison.target_met ? ' lead-met' : ''}`}>
+                  <div className="lead-head">
+                    <h3>Change lead time</h3>
+                    <span className={`compare-badge ${leadComparison.target_met ? 'better' : 'same'}`}>
+                      {leadComparison.target_met ? 'Цель −15% достигнута' : 'Цель −15%'}
+                    </span>
+                  </div>
+                  {(leadComparison.before != null || leadComparison.after != null) && (
+                    <div className="lead-values">
+                      <span>
+                        <b>
+                          {leadComparison.before != null
+                            ? formatComparisonValue(leadComparison.before, 'lead')
+                            : '—'}
+                        </b>{' '}
+                        ч до
+                      </span>
+                      <span className="lead-arrow" aria-hidden="true">
+                        →
+                      </span>
+                      <span>
+                        <b>
+                          {leadComparison.after != null
+                            ? formatComparisonValue(leadComparison.after, 'lead')
+                            : '—'}
+                        </b>{' '}
+                        ч после
+                      </span>
+                      {leadHasBoth && (
+                        <span
+                          className={`lead-delta ${
+                            Number(leadComparison.delta) < 0 ? 'better' : 'worse'
+                          }`}
+                        >
+                          {formatPercent(leadComparison.delta_percent)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <p className="lead-hint">
+                    {leadHasBoth
+                      ? 'Среднее время от создания PR/MR до слияния. Цель пилота: снижение на 15% и более после внедрения рекомендаций.'
+                      : 'Нет данных о слиянии PR/MR в GitHub/GitLab API хотя бы в одной из проверок — Change lead time не рассчитан.'}
+                  </p>
+                </div>
+              )}
+
+              {comparisonData.metrics?.length > 0 && (
+                <div className="compare-table" role="table" aria-label="Сравнение метрик до и после">
+                  <div className="compare-row compare-row-head" role="row">
+                    <span>Метрика</span>
+                    <span>До</span>
+                    <span>После</span>
+                    <span>Изменение</span>
+                  </div>
+                  {comparisonData.metrics.map((item) => (
+                    <div className="compare-row" role="row" key={item.key}>
+                      <span>{COMPARISON_LABELS[item.key] || item.key}</span>
+                      <b>{formatComparisonValue(item.before, item.key)}</b>
+                      <b>{formatComparisonValue(item.after, item.key)}</b>
+                      <span className={`compare-delta ${comparisonDeltaClass(item)}`}>
+                        {formatComparisonDelta(item)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CollapsibleSection>
+          )}
+
           {report && !report.hasStructure && report.counts.total > 0 && (
         <p className="notice">
           Не удалось разобрать структуру ответа GigaChat — ниже приведён полный текст.

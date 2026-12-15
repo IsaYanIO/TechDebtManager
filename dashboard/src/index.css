@@ -11,13 +11,34 @@
   --critical-soft: #fee2e2;
   --high: #ea580c;
   --low: #1d4ed8;
+  --good: #15803d;
+  --good-soft: #dcfce7;
   --radius: 18px;
+  --mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
 
   font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* Вторая тема: тёмная, технологичная. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #08060f;
+  --surface: #150f28;
+  --text: #eeeaff;
+  --muted: #a49dc9;
+  --border: #2c2350;
+  --accent: #a78bfa;
+  --accent-soft: rgba(139, 92, 246, 0.12);
+  --critical: #ef4444;
+  --critical-soft: rgba(239, 68, 68, 0.16);
+  --high: #fb923c;
+  --low: #60a5fa;
+  --good: #4ade80;
+  --good-soft: rgba(34, 197, 94, 0.14);
 }
 
 * {
@@ -38,7 +59,31 @@ body {
   color: var(--text);
 }
 
+/* Тёмная тема: свечение и сетка на фоне. */
+:root[data-theme='dark'] body {
+  background:
+    radial-gradient(circle at 12% -8%, rgba(109, 40, 217, 0.38), transparent 45%),
+    radial-gradient(circle at 92% 4%, rgba(168, 85, 247, 0.18), transparent 42%),
+    var(--bg);
+  background-attachment: fixed;
+}
+
+:root[data-theme='dark'] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(150, 124, 255, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(150, 124, 255, 0.07) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(circle at 50% 0%, rgba(0, 0, 0, 0.9), rgba(0, 0, 0, 0.25) 70%);
+}
+
 #root {
+  position: relative;
+  z-index: 1;
   min-height: 100vh;
   min-height: 100dvh;
 }

@@ -4,7 +4,7 @@ import { LEVELS, parseGigachatReport } from './gigachatReport';
 const STEPS = [
   { id: 'clone', label: 'Клонирование репозитория' },
   { id: 'scan', label: 'Проверка SonarQube' },
-  { id: 'explain', label: 'Объяснение и ранжирование GigaChat' },
+  { id: 'explain', label: 'Объяснение, приоритизация и roadmap GigaChat' },
 ];
 
 async function requestJson(url, options) {
@@ -58,7 +58,7 @@ function stepIndex(job) {
   if (!job) return -1;
   if (job.stage === 'cloning') return 0;
   if (job.stage === 'scanning' || job.stage === 'collecting') return 1;
-  if (job.stage === 'analyzing') return 2;
+  if (job.stage === 'analyzing' || job.stage === 'planning') return 2;
   if (job.stage === 'done') return STEPS.length;
   return -1;
 }
@@ -66,9 +66,15 @@ function stepIndex(job) {
 // Ветка из ссылки на ветку: .../tree/<ветка> (в GitLab — .../-/tree/<ветка>).
 function branchFromUrl(value) {
   try {
-    const parts = new URL(value.trim()).pathname.split('/').filter(Boolean);
+    const raw = value.trim();
+    if (!raw) return '';
+    const url = raw.includes('://') ? new URL(raw) : new URL(`https://${raw}`);
+    const parts = url.pathname.split('/').filter(Boolean);
     const index = parts.indexOf('tree');
-    return index === -1 ? '' : parts.slice(index + 1).join('/');
+    if (index === -1) return '';
+    const tail = parts.slice(index + 1);
+    const dash = tail.indexOf('-');
+    return (dash === -1 ? tail : tail.slice(0, dash)).join('/');
   } catch {
     return '';
   }
@@ -270,12 +276,13 @@ export default function CheckDialog({
         {!job && !summary && (
           <form className="check-form" onSubmit={handleSubmit} autoComplete="off">
             <label>
-              Ссылка на репозиторий
+              Ссылка на репозиторий GitHub или GitLab
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 name="repo-url"
                 autoComplete="off"
-                placeholder="https://github.com/owner/repo"
+                placeholder="https://github.com/owner/repo или https://gitlab.com/group/repo"
                 value={repoUrl}
                 onChange={(event) => setRepoUrl(event.target.value)}
                 autoFocus
@@ -333,7 +340,7 @@ export default function CheckDialog({
         )}
 
         {job && !summary && (
-          <div className="check-progress">
+          <div className="check-progress" aria-busy={running}>
             <p className="check-repo">{job.repo_url}</p>
 
             <ol className="steps">
@@ -341,9 +348,13 @@ export default function CheckDialog({
                 const state = stateFor(index);
                 return (
                   <li className={`step ${state}`} key={step.id}>
-                    <span className="step-dot">
-                      {state === 'done' ? '✓' : state === 'error' ? '!' : index + 1}
-                    </span>
+                    {state === 'active' ? (
+                      <span className="step-spinner" aria-hidden="true" />
+                    ) : (
+                      <span className="step-dot">
+                        {state === 'done' ? '✓' : state === 'error' ? '!' : index + 1}
+                      </span>
+                    )}
                     {step.label}
                   </li>
                 );
@@ -364,7 +375,12 @@ export default function CheckDialog({
               </>
             )}
 
-            {job.status === 'done' && <p className="check-message">Готовлю итоги…</p>}
+            {job.status === 'done' && (
+              <p className="check-message check-message-busy">
+                <span className="step-spinner" aria-hidden="true" />
+                Готовлю итоги…
+              </p>
+            )}
             {error && <p className="check-error">{error}</p>}
           </div>
         )}
