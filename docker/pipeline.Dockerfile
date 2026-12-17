@@ -31,11 +31,13 @@ RUN apt-get update \
 COPY --from=scanner /opt/sonar-scanner /opt/sonar-scanner
 COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
 
-# Правила Semgrep p/default кладём в образ на этапе сборки. При проверке
-# Semgrep не скачивает ни инструмент, ни правила из сети.
+# Правила Semgrep кладём в образ на этапе сборки. При проверке Semgrep не
+# скачивает ни инструмент, ни правила из сети: p/default покрывает основные
+# языки, app-types.yml — мобильные, десктопные и веб-приложения.
 RUN mkdir -p /opt/semgrep-rules \
     && curl -fsSL https://semgrep.dev/c/p/default -o /opt/semgrep-rules/default.yml \
     && test -s /opt/semgrep-rules/default.yml
+COPY docker/semgrep/app-types.yml /opt/semgrep-rules/app-types.yml
 
 # 11.3.0 — последняя версия Scanner for .NET, совместимая с SonarQube 9.9
 # (12.x требует SonarQube 2025.1+).
@@ -51,6 +53,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY api.py .
 COPY auth.py .
+COPY priority_ml.py .
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--help"]

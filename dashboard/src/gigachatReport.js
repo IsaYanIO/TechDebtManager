@@ -2,12 +2,80 @@
 // GigaChat отвечает в свободной форме, поэтому парсер терпим к формулировкам
 // и всегда возвращает исходный текст — его можно показать как есть.
 
-const TYPE_LABELS = {
+export const TYPE_LABELS = {
   BUG: 'Баг',
   CODE_SMELL: 'Код-смелл',
   VULNERABILITY: 'Уязвимость',
   SECURITY_HOTSPOT: 'Хотспот безопасности',
 };
+
+const SEVERITY_LABELS = {
+  BLOCKER: 'Блокер',
+  CRITICAL: 'Критично',
+  MAJOR: 'Высоко',
+  MINOR: 'Средне',
+  INFO: 'Информация',
+  ERROR: 'Ошибка',
+  WARNING: 'Предупреждение',
+  UNKNOWN: 'Неизвестно',
+};
+
+const SEMGREP_SEVERITY_LABELS = {
+  ERROR: 'Ошибка',
+  WARNING: 'Предупреждение',
+  INFO: 'Информация',
+};
+
+const CWE_RU = {
+  'CWE-915': 'Неконтролируемое изменение свойств объекта (mass assignment)',
+  'CWE-926': 'Некорректный экспорт компонентов Android-приложения',
+  'CWE-1333': 'Неэффективная сложность регулярного выражения (ReDoS)',
+  'CWE-319': 'Передача данных в открытом виде',
+  'CWE-295': 'Некорректная проверка сертификата',
+  'CWE-79': 'Межсайтовый скриптинг (XSS)',
+  'CWE-798': 'Жёстко заданные учётные данные',
+  'CWE-120': 'Копирование в буфер без проверки размера',
+  'CWE-78': 'Внедрение команд операционной системы',
+};
+
+const RULE_MESSAGE_RU = {
+  exported_activity:
+    'Приложение экспортирует activity. Любое приложение на устройстве может запустить её и получить доступ к данным или действиям приложения. Убедитесь, что у экспортированных компонентов нет лишних прав доступа.',
+  'mass-assignment':
+    'В коде возможна массовая подмена свойств (mass assignment). Злоумышленник может добавить лишние поля в запрос и изменить объект приложения. Разрешайте только ожидаемые поля явно.',
+  'detect-non-literal-regexp':
+    'RegExp() создаётся из аргумента функции. Злоумышленник может вызвать отказ в обслуживании (ReDoS): регулярное выражение заблокирует основной поток. Используйте проверенный шаблон или экранируйте ввод.',
+};
+
+export function typeLabel(value) {
+  return TYPE_LABELS[String(value || '').toUpperCase()] || 'Проблема';
+}
+
+export function severityLabel(value) {
+  return SEVERITY_LABELS[String(value || '').toUpperCase()] || value || '—';
+}
+
+export function semgrepSeverityLabel(value) {
+  return SEMGREP_SEVERITY_LABELS[String(value || '').toUpperCase()] || value || '—';
+}
+
+export function localizeCweText(value) {
+  const text = String(value ?? '');
+  const match = text.match(/^(CWE-\d+)\s*:?\s*(.*)$/i);
+  if (!match) return text;
+  const title = CWE_RU[match[1].toUpperCase()];
+  return title ? `${match[1].toUpperCase()}: ${title}` : text;
+}
+
+export function localizeFindingMessage(item) {
+  const message = String(item?.message ?? '');
+  if (/[А-Яа-яЁё]/.test(message)) return message;
+  const rule = String(item?.rule ?? '').toLowerCase();
+  for (const [needle, text] of Object.entries(RULE_MESSAGE_RU)) {
+    if (rule.includes(needle)) return text;
+  }
+  return message;
+}
 
 export const LEVELS = {
   critical: { label: 'Критично', weight: 0 },

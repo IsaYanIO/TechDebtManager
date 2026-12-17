@@ -3,8 +3,10 @@ import { LEVELS, parseGigachatReport } from './gigachatReport';
 
 const STEPS = [
   { id: 'clone', label: 'Клонирование репозитория' },
-  { id: 'scan', label: 'Проверка SonarQube и Semgrep' },
-  { id: 'explain', label: 'Объяснение, приоритизация и roadmap GigaChat' },
+  { id: 'sonar', label: 'Проверка SonarQube' },
+  { id: 'semgrep', label: 'Проверка Semgrep' },
+  { id: 'ml', label: 'ML-модель оценивает риски и приоритеты' },
+  { id: 'explain', label: 'GigaChat объясняет каждый пункт и предлагает рефакторинг' },
 ];
 
 async function requestJson(url, options) {
@@ -59,8 +61,10 @@ function formatDuration(rawSeconds) {
 function stepIndex(job) {
   if (!job) return -1;
   if (job.stage === 'cloning') return 0;
-  if (['scanning', 'semgrep', 'collecting'].includes(job.stage)) return 1;
-  if (job.stage === 'analyzing' || job.stage === 'planning') return 2;
+  if (['scanning', 'collecting'].includes(job.stage)) return 1;
+  if (job.stage === 'semgrep') return 2;
+  if (job.stage === 'planning') return 3;
+  if (job.stage === 'analyzing') return 4;
   if (job.stage === 'done') return STEPS.length;
   return -1;
 }
@@ -101,9 +105,13 @@ export default function CheckDialog({
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [elapsed, setElapsed] = useState(0);
 
   const running = job?.status === 'queued' || job?.status === 'running';
+  const cancelPending = cancelling || job?.status === 'cancelling';
+  const polling = running || job?.status === 'cancelling';
+  const cancelled = job?.status === 'cancelled';
   const jobId = job?.job_id;
 
   // Открытие диалога всегда начинается с чистой формы: для обычной проверки —
@@ -118,6 +126,7 @@ export default function CheckDialog({
     setJob(null);
     setSummary(null);
     setError('');
+    setCancelling(false);
     setElapsed(0);
   }, [open, initialRepo]);
 
@@ -145,7 +154,7 @@ export default function CheckDialog({
   }, [running, jobId]);
 
   useEffect(() => {
-    if (!jobId || !running) return undefined;
+    if (!jobId || !polling) return undefined;
 
     const timer = setInterval(() => {
       requestJson(`/api/check/${jobId}`)
@@ -166,7 +175,7 @@ export default function CheckDialog({
     }, 2000);
 
     return () => clearInterval(timer);
-  }, [jobId, running]);
+  }, [jobId, polling]);
 
   useEffect(() => {
     if (job?.status !== 'done') return undefined;
@@ -231,7 +240,24 @@ export default function CheckDialog({
     setJob(null);
     setSummary(null);
     setError('');
+    setCancelling(false);
     setElapsed(0);
+  }
+
+  async function handleCancel() {
+    if (!jobId || cancelPending) return;
+    setCancelling(true);
+    setError('');
+    try {
+      const updated = await requestJson(`/api/check/${jobId}/cancel`, {
+        method: 'POST',
+      });
+      setJob(updated);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setCancelling(false);
+    }
   }
 
   const activeIndex = stepIndex(job);
@@ -383,6 +409,35 @@ export default function CheckDialog({
                 Готовлю итоги…
               </p>
             )}
+
+            {polling && (
+              <button
+                type="button"
+                className="secondary check-cancel"
+                onClick={handleCancel}
+                disabled={cancelPending}
+              >
+                {cancelPending ? 'Отменяю…' : 'Отменить проверку'}
+              </button>
+            )}
+
+            {cancelled && (
+              <>
+                <p className="check-hint">
+                  {projectKey
+                    ? 'Предыдущий результат проекта остался без изменений.'
+                    : 'Результат не сохранён.'}
+                </p>
+                <div className="result-actions">
+                  <button type="button" className="primary" onClick={reset}>
+                    Попробовать снова
+                  </button>
+                  <button type="button" className="secondary" onClick={onClose}>
+                    Закрыть
+                  </button>
+                </div>
+              </>
+            )}
             {error && <p className="check-error">{error}</p>}
           </div>
         )}
@@ -391,6 +446,14 @@ export default function CheckDialog({
           <div className="check-result">
             <p className="check-eyebrow">Итоги проверки</p>
             <h3>{summary.sonar.project_key}</h3>
+            {job?.result?.profile && (
+              <p className="check-hint">Тип проекта: {job.result.profile}</p>
+            )}
+            {summary.sonar.sonar_error && (
+              <p className="check-hint">
+                SonarQube пропустил часть кода: {summary.sonar.sonar_error}. Находки ниже собрал Semgrep.
+              </p>
+            )}
 
             <div className="result-grid">
               <div className="result-card">
@@ -420,6 +483,10 @@ export default function CheckDialog({
               <div className="result-card">
                 <p>Время проверки</p>
                 <p>{formatDuration(job?.result?.duration_seconds)}</p>
+              </div>
+              <div className="result-card">
+                <p>SLA ≤15 мин</p>
+                <p>{job?.result?.sla_met === true ? 'Да' : job?.result?.sla_met === false ? 'Нет' : '—'}</p>
               </div>
             </div>
 

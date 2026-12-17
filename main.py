@@ -31,8 +31,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -41,6 +43,8 @@ try:
     import requests
 except ImportError:  # библиотека проверяется в _require_requests()
     requests = None
+
+import priority_ml
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -51,24 +55,94 @@ SONAR_DATA_PATH = DATA_DIR / "sonar_full_data.json"
 SEMGREP_DATA_PATH = DATA_DIR / "semgrep_full_data.json"
 GIGACHAT_REPORT_PATH = DATA_DIR / "gigachat_explanations.txt"
 ROADMAP_PATH = DATA_DIR / "roadmap.json"
+PRIORITY_MODEL_PATH = DATA_DIR / "ml" / "priority_model.json"
 
 DEFAULT_SEMGREP_RULES_DIR = "/opt/semgrep-rules"
 SEMGREP_EXCLUDES = (
-    ".git",
-    "node_modules",
-    "dist",
-    "build",
-    "coverage",
-    "vendor",
-    "venv",
-    ".venv",
-    "__pycache__",
-    ".scannerwork",
+    ".git", ".idea", ".vs", ".vscode", "node_modules", "bower_components",
+    "dist", "build", "bin", "obj", "target", "out", "coverage", "TestResults",
+    "vendor", "venv", ".venv", "__pycache__", ".scannerwork", ".gradle",
+    ".kotlin", ".cxx", "CMakeFiles", "Pods", "Carthage", "DerivedData",
+    "xcuserdata", ".dart_tool", ".pub-cache", ".next", ".nuxt", ".svelte-kit",
+    ".angular", ".turbo", ".parcel-cache", ".terraform", ".serverless",
+    "storybook-static", "__MACOSX", ".expo", ".eas", ".tox",
+    "*.min.js", "*.min.css", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
 )
 SEMGREP_SEVERITY_MAP = {"ERROR": "CRITICAL", "WARNING": "MAJOR", "INFO": "MINOR"}
+TRANSLATION_CACHE_PATH = DATA_DIR / "translations_ru.json"
 SEVERITY_ORDER = {"BLOCKER": 0, "CRITICAL": 1, "MAJOR": 2, "MINOR": 3, "INFO": 4}
 
 DEFAULT_PROJECT_KEY = "TechDebtManager"
+
+
+class JobCancelled(Exception):
+    """Проверка отменена пользователем."""
+
+
+def _check_cancel(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled("Проверка отменена")
+
+
+def _wait_cancel(cancel_event, seconds):
+    """Пауза, которую можно прервать отменой проверки."""
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise JobCancelled("Проверка отменена")
+
+
+def _call_with_cancel(func, cancel_event=None):
+    """Вызывает блокирующую функцию и следит за отменой в отдельном потоке."""
+    if cancel_event is None:
+        return func()
+    outcome = {}
+
+    def worker():
+        try:
+            outcome["value"] = func()
+        except BaseException as exc:  # noqa: BLE001 — передаём ошибку в основной поток
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        if cancel_event.is_set():
+            raise JobCancelled("Проверка отменена")
+        thread.join(0.3)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
+def run_process(command, cancel_event=None, timeout=None, **kwargs):
+    """subprocess.run с отменой: при отмене процесс сразу завершается."""
+    check = kwargs.pop("check", False)
+    if cancel_event is None:
+        return subprocess.run(command, timeout=timeout, check=check, **kwargs)
+    process = subprocess.Popen(command, **kwargs)
+    deadline = time.monotonic() + timeout if timeout else None
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=0.3)
+            result = subprocess.CompletedProcess(
+                command, process.returncode, stdout, stderr
+            )
+            if check and result.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    result.returncode, command, output=stdout, stderr=stderr
+                )
+            return result
+        except subprocess.TimeoutExpired:
+            if cancel_event.is_set():
+                process.kill()
+                process.communicate()
+                raise JobCancelled("Проверка отменена")
+            if deadline is not None and time.monotonic() >= deadline:
+                process.kill()
+                process.communicate()
+                raise subprocess.TimeoutExpired(command, timeout)
 DEFAULT_SONAR_URL = "http://localhost:9000"
 DEFAULT_GIGACHAT_MODEL = "GigaChat-2-Max"
 DEFAULT_TIMEOUT = 300
@@ -108,6 +182,36 @@ def require_requests():
         raise PipelineError(
             "Не установлена библиотека requests. Выполните: pip install -r requirements.txt"
         )
+
+
+HTTP_RETRIES = 3
+HTTP_RETRY_DELAY = 1.5
+
+
+def request_get(url, retries=HTTP_RETRIES, cancel_event=None, **kwargs):
+    """GET с повторами при сбое сети и временных ошибках сервера (429, 5xx)."""
+    require_requests()
+    kwargs.setdefault("timeout", 30)
+    attempts = max(1, int(retries))
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        _check_cancel(cancel_event)
+        try:
+            response = requests.get(url, **kwargs)
+            if response.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(
+                    f"HTTP {response.status_code}", response=response
+                )
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= attempts:
+                break
+            delay = HTTP_RETRY_DELAY * (2 ** (attempt - 1))
+            log(f"⚠️  Сбой сети: {exc}. Повтор {attempt + 1}/{attempts} через {delay:.1f} с")
+            _wait_cancel(cancel_event, delay)
+    raise last_error
 
 
 # ---------------------------------------------------------------------------
@@ -175,8 +279,11 @@ def branch_candidates_from_url(repo_url):
     return ["/".join(tail[:size]) for size in range(len(tail), 0, -1)]
 
 
-def clone_repository(repo_url, destination=None, token="", branch=None, force=False):
+def clone_repository(
+    repo_url, destination=None, token="", branch=None, force=False, cancel_event=None
+):
     """Скачивает код репозитория GitHub/GitLab в workspace/<repo> (или в destination)."""
+    _check_cancel(cancel_event)
     host, owner, repo = parse_repo_url(repo_url)
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
 
@@ -201,7 +308,7 @@ def clone_repository(repo_url, destination=None, token="", branch=None, force=Fa
     # Ссылка вида .../tree/<ветка> задаёт ветку, если она не указана явно.
     candidates = [branch] if branch else branch_candidates_from_url(repo_url)
     for candidate in candidates:
-        if git_clone(host, owner, repo, dest, token, candidate):
+        if git_clone(host, owner, repo, dest, token, candidate, cancel_event=cancel_event):
             log(f"✅ Репозиторий скачан: {dest} (ветка {candidate})")
             return dest
         if dest.exists():
@@ -210,12 +317,13 @@ def clone_repository(repo_url, destination=None, token="", branch=None, force=Fa
 
     branch = candidates[-1] if candidates else None
     log("⚠️  git clone не удался — скачиваю архив репозитория")
-    download_archive(host, owner, repo, branch, token, dest)
+    _check_cancel(cancel_event)
+    download_archive(host, owner, repo, branch, token, dest, cancel_event=cancel_event)
     log(f"✅ Архив распакован: {dest}")
     return dest
 
 
-def git_clone(host, owner, repo, dest, token, branch):
+def git_clone(host, owner, repo, dest, token, branch, cancel_event=None):
     git = shutil.which("git")
     if not git:
         return False
@@ -235,20 +343,22 @@ def git_clone(host, owner, repo, dest, token, branch):
     environment["GIT_TERMINAL_PROMPT"] = "0"  # не зависать на запросе пароля
 
     try:
-        subprocess.run(
+        result = run_process(
             command,
-            check=True,
+            cancel_event=cancel_event,
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        return True
-    except subprocess.CalledProcessError as exc:
-        message = (exc.stderr or "").strip().splitlines()
+    except OSError:
+        return False
+    if result.returncode != 0:
+        message = (result.stderr or "").strip().splitlines()
         if message:
             log(f"   git: {message[-1]}")
         return False
+    return True
 
 
 def git_last_commit_seconds(source):
@@ -331,8 +441,7 @@ def api_last_commit_seconds(repo_url, branch=None, token=""):
             headers["PRIVATE-TOKEN"] = token
 
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=30)
-        response.raise_for_status()
+        response = request_get(url, params=params, headers=headers, timeout=30)
         commits = response.json()
     except (requests.RequestException, ValueError):
         return None
@@ -432,32 +541,53 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
 
     def get_json(url, params=None):
         try:
-            response = requests.get(url, headers=headers, params=params, timeout=30)
-            response.raise_for_status()
+            response = request_get(url, headers=headers, params=params, timeout=30)
             return response.json()
         except (requests.RequestException, ValueError):
             return None
+
+    def get_json_parallel(tasks):
+        """Запрашивает несколько адресов API одновременно."""
+        if not tasks:
+            return {}
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+            futures = {
+                name: pool.submit(get_json, url, params)
+                for name, (url, params) in tasks.items()
+            }
+            for name, future in futures.items():
+                try:
+                    results[name] = future.result()
+                except Exception:  # noqa: BLE001 — одна ошибка не ломает сбор метрик
+                    results[name] = None
+        return results
 
     if is_github:
         api = "https://api.github.com"
         if token:
             headers["Authorization"] = f"token {token}"
-        info = get_json(f"{api}/repos/{owner}/{repo}")
-        if not isinstance(info, dict):
-            log(f"⚠️  GitHub API не отдал метрики для {owner}/{repo}")
-            return {}
-
         commit_params = {"since": since_iso, "per_page": 100}
         if branch:
             commit_params["sha"] = branch
-        commits = get_json(f"{api}/repos/{owner}/{repo}/commits", commit_params) or []
-        contributors = get_json(
-            f"{api}/repos/{owner}/{repo}/contributors", {"per_page": 100}
-        ) or []
-        pulls = get_json(
-            f"{api}/repos/{owner}/{repo}/pulls",
-            {"state": "all", "per_page": 100, "sort": "updated", "direction": "desc"},
-        ) or []
+        fetched = get_json_parallel(
+            {
+                "info": (f"{api}/repos/{owner}/{repo}", None),
+                "commits": (f"{api}/repos/{owner}/{repo}/commits", commit_params),
+                "contributors": (f"{api}/repos/{owner}/{repo}/contributors", {"per_page": 100}),
+                "pulls": (
+                    f"{api}/repos/{owner}/{repo}/pulls",
+                    {"state": "all", "per_page": 100, "sort": "updated", "direction": "desc"},
+                ),
+            }
+        )
+        info = fetched.get("info")
+        if not isinstance(info, dict):
+            log(f"⚠️  GitHub API не отдал метрики для {owner}/{repo}")
+            return {}
+        commits = fetched.get("commits") or []
+        contributors = fetched.get("contributors") or []
+        pulls = fetched.get("pulls") or []
 
         authors = {
             ((item.get("author") or {}).get("login") or (item.get("commit") or {}).get("author", {}).get("email") or item.get("sha"))
@@ -486,27 +616,37 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
         if token:
             headers["PRIVATE-TOKEN"] = token
         project = quote(f"{owner}/{repo}", safe="")
-        info = get_json(f"{api}/projects/{project}")
-        if not isinstance(info, dict):
-            log(f"⚠️  GitLab API не отдал метрики для {owner}/{repo}")
-            return {}
-
         commit_params = {"since": since_iso, "per_page": 100}
         if branch:
             commit_params["ref_name"] = branch
-        commits = get_json(f"{api}/projects/{project}/repository/commits", commit_params) or []
-        contributors = get_json(
-            f"{api}/projects/{project}/repository/contributors", {"per_page": 100}
-        ) or []
-        merges = get_json(
-            f"{api}/projects/{project}/merge_requests",
-            {"state": "merged", "per_page": 100, "order_by": "updated_at"},
-        ) or []
-        opened = get_json(
-            f"{api}/projects/{project}/merge_requests",
-            {"state": "opened", "per_page": 100},
-        ) or []
-        issue_stats = get_json(f"{api}/projects/{project}/issues_statistics") or {}
+        fetched = get_json_parallel(
+            {
+                "info": (f"{api}/projects/{project}", None),
+                "commits": (f"{api}/projects/{project}/repository/commits", commit_params),
+                "contributors": (
+                    f"{api}/projects/{project}/repository/contributors",
+                    {"per_page": 100},
+                ),
+                "merges": (
+                    f"{api}/projects/{project}/merge_requests",
+                    {"state": "merged", "per_page": 100, "order_by": "updated_at"},
+                ),
+                "opened": (
+                    f"{api}/projects/{project}/merge_requests",
+                    {"state": "opened", "per_page": 100},
+                ),
+                "issue_stats": (f"{api}/projects/{project}/issues_statistics", None),
+            }
+        )
+        info = fetched.get("info")
+        if not isinstance(info, dict):
+            log(f"⚠️  GitLab API не отдал метрики для {owner}/{repo}")
+            return {}
+        commits = fetched.get("commits") or []
+        contributors = fetched.get("contributors") or []
+        merges = fetched.get("merges") or []
+        opened = fetched.get("opened") or []
+        issue_stats = fetched.get("issue_stats") or {}
         open_issues = (
             ((issue_stats.get("statistics") or {}).get("counts") or {}).get("opened")
             if isinstance(issue_stats, dict)
@@ -546,7 +686,8 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
     return metrics
 
 
-def download_archive(host, owner, repo, branch, token, dest):
+def download_archive(host, owner, repo, branch, token, dest, cancel_event=None):
+    _check_cancel(cancel_event)
     require_requests()
     headers = {"User-Agent": "TechDebtManager"}
 
@@ -569,21 +710,34 @@ def download_archive(host, owner, repo, branch, token, dest):
     suffix = ".tar.gz" if kind == "tar" else ".zip"
     with tempfile.TemporaryDirectory() as tmp_dir:
         archive_path = Path(tmp_dir) / f"repository{suffix}"
-        try:
-            with requests.get(
-                url,
-                headers=headers,
-                params=params,
-                stream=True,
-                timeout=180,
-                allow_redirects=True,
-            ) as response:
-                response.raise_for_status()
-                with archive_path.open("wb") as handle:
-                    for chunk in response.iter_content(chunk_size=262144):
-                        handle.write(chunk)
-        except requests.RequestException as exc:
-            raise PipelineError(f"Не удалось скачать архив репозитория: {exc}") from exc
+        last_error = None
+        for attempt in range(1, HTTP_RETRIES + 1):
+            _check_cancel(cancel_event)
+            try:
+                with requests.get(
+                    url,
+                    headers=headers,
+                    params=params,
+                    stream=True,
+                    timeout=180,
+                    allow_redirects=True,
+                ) as response:
+                    response.raise_for_status()
+                    with archive_path.open("wb") as handle:
+                        for chunk in response.iter_content(chunk_size=262144):
+                            _check_cancel(cancel_event)
+                            handle.write(chunk)
+                last_error = None
+                break
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt >= HTTP_RETRIES:
+                    break
+                delay = HTTP_RETRY_DELAY * (2 ** (attempt - 1))
+                log(f"⚠️  Сбой загрузки: {exc}. Повтор {attempt + 1}/{HTTP_RETRIES} через {delay:.1f} с")
+                _wait_cancel(cancel_event, delay)
+        if last_error is not None:
+            raise PipelineError(f"Не удалось скачать архив репозитория: {last_error}") from last_error
 
         if kind == "tar":
             extract_tar(archive_path, dest)
@@ -647,8 +801,7 @@ def sonar_get(path, sonar_url, sonar_token, params=None):
     url = f"{sonar_url.rstrip('/')}{path}"
     auth = (sonar_token, "") if sonar_token else None
     try:
-        response = requests.get(url, params=params, auth=auth, timeout=60)
-        response.raise_for_status()
+        response = request_get(url, params=params, auth=auth, timeout=60)
         return response.json()
     except requests.RequestException as exc:
         raise PipelineError(f"Запрос к SonarQube {path} не удался: {exc}") from exc
@@ -746,6 +899,7 @@ def collect_sonar_data(
         repo_metrics = collect_repo_metrics(repo_url, branch, token)
 
     issues = get_project_issues(project_key, sonar_url, sonar_token)
+    localize_sonar_issues(issues)
 
     payload = {
         "project_key": project_key,
@@ -772,12 +926,56 @@ def collect_sonar_data(
     return payload
 
 
-def wait_for_sonarqube(sonar_url, timeout=DEFAULT_TIMEOUT):
+def write_empty_sonar_data(
+    project_key,
+    sonar_url,
+    error,
+    output_path=SONAR_DATA_PATH,
+    source=None,
+    repo_url="",
+    branch=None,
+    token="",
+    repo_metrics=None,
+):
+    """Сохраняет пустой отчёт SonarQube, если он не смог разобрать стек.
+
+    Нужен, чтобы проверка не останавливалась: Semgrep добавит находки в этот
+    же файл, а причина пропуска SonarQube сохранится в поле sonar_error.
+    """
+    if repo_metrics is None and repo_url:
+        repo_metrics = collect_repo_metrics(repo_url, branch, token)
+    profile = detect_project_profile(source) if source else {}
+    payload = {
+        "project_key": project_key,
+        "sonar_url": sonar_url,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "metrics": [],
+        "issues": [],
+        "repo_metrics": repo_metrics or {},
+        "sonar_error": str(error),
+        "profile": {
+            "kinds": profile.get("kinds", []),
+            "languages": profile.get("languages", {}),
+            "sonar_supported": profile.get("supported", []),
+            "semgrep_supported": profile.get("semgrep_supported", []),
+        },
+    }
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(payload, indent=4, ensure_ascii=False), encoding="utf-8"
+    )
+    log(f"⚠️  Отчёт SonarQube пустой ({error}). Данные сохранены: {output_path}")
+    return payload
+
+
+def wait_for_sonarqube(sonar_url, timeout=DEFAULT_TIMEOUT, cancel_event=None):
     """Ждёт, пока SonarQube поднимется и отдаст статус UP."""
     require_requests()
     url = f"{sonar_url.rstrip('/')}/api/system/status"
     deadline = time.time() + timeout
     while time.time() < deadline:
+        _check_cancel(cancel_event)
         try:
             response = requests.get(url, timeout=10)
             if response.ok and response.json().get("status") == "UP":
@@ -786,14 +984,28 @@ def wait_for_sonarqube(sonar_url, timeout=DEFAULT_TIMEOUT):
         except requests.RequestException:
             pass
         log("   ... SonarQube ещё запускается")
-        time.sleep(5)
+        _wait_cancel(cancel_event, 5)
     return False
 
 
-def read_ce_task_id(source):
+def sonar_working_directory(project_key):
+    """Рабочая папка sonar-scanner в /tmp контейнера, а не в папке проекта.
+
+    Анализатор JavaScript/TypeScript раскладывает в рабочую папку около
+    10 000 файлов eslint-bridge. На диске Windows через bind-mount это
+    занимает минуты, в /tmp контейнера — секунды.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(project_key or "project"))
+    return Path(tempfile.gettempdir()) / "sonar-work" / safe
+
+
+def read_ce_task_id(source, work_dir=None):
     """Возвращает ceTaskId из отчёта sonar-scanner или Scanner for MSBuild."""
     source = Path(source)
-    reports = [source / ".scannerwork" / "report-task.txt"]
+    reports = []
+    if work_dir:
+        reports.append(Path(work_dir) / "report-task.txt")
+    reports.append(source / ".scannerwork" / "report-task.txt")
     try:
         # Scanner for MSBuild кладёт отчёт в .sonarqube/out/...
         reports.extend((source / ".sonarqube").rglob("report-task.txt"))
@@ -812,7 +1024,12 @@ def read_ce_task_id(source):
 
 
 def wait_for_computation(
-    project_key, sonar_url, sonar_token, timeout=DEFAULT_TIMEOUT, task_id=None
+    project_key,
+    sonar_url,
+    sonar_token,
+    timeout=DEFAULT_TIMEOUT,
+    task_id=None,
+    cancel_event=None,
 ):
     """Ждёт завершения фоновой обработки отчёта (Compute Engine).
 
@@ -826,6 +1043,7 @@ def wait_for_computation(
     if task_id:
         url = f"{sonar_url.rstrip('/')}/api/ce/task"
         while time.time() < deadline:
+            _check_cancel(cancel_event)
             try:
                 response = requests.get(url, params={"id": task_id}, auth=auth, timeout=15)
                 if response.ok:
@@ -844,13 +1062,14 @@ def wait_for_computation(
             except requests.RequestException:
                 pass
             log("   ... SonarQube обрабатывает отчёт")
-            time.sleep(2)
+            _wait_cancel(cancel_event, 2)
         log("⚠️  SonarQube всё ещё обрабатывает отчёт — собираю то, что уже доступно")
         return False
 
     url = f"{sonar_url.rstrip('/')}/api/ce/component"
-    time.sleep(2)  # даём SonarQube поставить задачу в очередь
+    _wait_cancel(cancel_event, 2)  # даём SonarQube поставить задачу в очередь
     while time.time() < deadline:
+        _check_cancel(cancel_event)
         try:
             response = requests.get(url, params={"component": project_key}, auth=auth, timeout=15)
             if response.ok:
@@ -869,7 +1088,7 @@ def wait_for_computation(
         except requests.RequestException:
             pass
         log("   ... SonarQube обрабатывает отчёт")
-        time.sleep(3)
+        _wait_cancel(cancel_event, 3)
     log("⚠️  SonarQube всё ещё обрабатывает отчёт — собираю то, что уже доступно")
     return False
 
@@ -910,9 +1129,14 @@ def start_sonarqube(compose_file=SONAR_COMPOSE_FILE):
 
 
 SKIP_SCAN_DIRS = {
-    ".git", ".idea", "node_modules", "dist", "build", "target", ".gradle", ".venv",
-    "venv", "bin", "obj", "vendor", "Pods", ".dart_tool", "coverage", ".next",
-    ".nuxt", "out", ".tox", "__pycache__",
+    ".git", ".idea", ".vs", ".vscode", "node_modules", "bower_components",
+    "dist", "build", "bin", "obj", "target", "out", "coverage", "TestResults",
+    ".gradle", ".kotlin", ".cxx", "CMakeFiles", ".venv", "venv", "vendor",
+    "Pods", "Carthage", "DerivedData", "xcuserdata", ".dart_tool", ".pub-cache",
+    ".next", ".nuxt", ".svelte-kit", ".angular", ".turbo", ".parcel-cache",
+    ".tox", "__pycache__", ".terraform", ".serverless", "storybook-static",
+    "__MACOSX", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".expo", ".eas",
+    ".maestro",
 }
 
 # Расширения исходников -> язык в терминах SonarQube.
@@ -955,31 +1179,64 @@ LANGUAGE_BY_SUFFIX = {
     ".rs": "Rust",
     ".m": "Objective-C",
     ".mm": "Objective-C",
+    ".tf": "Terraform",
+    ".tfvars": "Terraform",
 }
 
 # Языки, которые разбирает открытая SonarQube Community Edition (то, что у нас запущено).
 COMMUNITY_LANGUAGES = {
     "Java", "Kotlin", "C#", "VB.NET", "JavaScript", "TypeScript", "Vue", "Svelte",
     "HTML", "CSS", "Python", "PHP", "Go", "Ruby", "Scala", "Groovy", "XML", "SQL",
+    "Terraform", "Docker",
+}
+
+# Языки, которые разбирает Semgrep CE: он закрывает Swift, Objective-C, Dart,
+# C/C++, Rust и другие стеки, которых нет в открытой SonarQube.
+SEMGREP_LANGUAGES = {
+    "Java", "Kotlin", "C#", "JavaScript", "TypeScript", "Vue", "HTML",
+    "Python", "PHP", "Go", "Ruby", "Scala", "XML", "Swift", "Dart",
+    "C/C++", "Rust", "Objective-C", "Terraform", "Docker",
 }
 
 SCAN_EXCLUSIONS = [
-    "**/.git/**", "**/node_modules/**", "**/dist/**", "**/build/**", "**/bin/**",
-    "**/obj/**", "**/target/**", "**/.gradle/**", "**/.venv/**", "**/venv/**",
-    "**/vendor/**", "**/Pods/**", "**/.dart_tool/**", "**/coverage/**", "**/out/**",
-    "**/*.min.js", "**/*.min.css", "**/*.designer.cs", "**/package-lock.json",
-    "**/yarn.lock", "**/pnpm-lock.yaml",
+    "**/.git/**", "**/.idea/**", "**/.vs/**", "**/.vscode/**",
+    "**/node_modules/**", "**/bower_components/**", "**/dist/**", "**/build/**",
+    "**/bin/**", "**/obj/**", "**/target/**", "**/out/**", "**/coverage/**",
+    "**/TestResults/**", "**/.gradle/**", "**/.kotlin/**", "**/.cxx/**",
+    "**/CMakeFiles/**", "**/cmake-build-*/**", "**/.venv/**", "**/venv/**",
+    "**/vendor/**", "**/Pods/**", "**/Carthage/**", "**/DerivedData/**",
+    "**/xcuserdata/**", "**/.dart_tool/**", "**/.pub-cache/**", "**/.next/**",
+    "**/.nuxt/**", "**/.svelte-kit/**", "**/.angular/**", "**/.turbo/**",
+    "**/.parcel-cache/**", "**/.terraform/**", "**/.serverless/**",
+    "**/storybook-static/**", "**/__MACOSX/**", "**/.expo/**", "**/.eas/**",
+    "**/.tox/**", "**/*.min.js", "**/*.min.css", "**/*.designer.cs",
+    "**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml",
 ]
 
 DOTNET_SUFFIXES = {".sln", ".csproj", ".vbproj", ".fsproj"}
 
+MARKER_NAMES = {
+    "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
+    "settings.gradle", "settings.gradle.kts", "gradle.properties",
+    "AndroidManifest.xml", "pubspec.yaml", "Package.swift", "go.mod",
+    "Gemfile", "composer.json", "requirements.txt", "pyproject.toml", "Pipfile",
+    "CMakeLists.txt", "meson.build", "Makefile", "makefile",
+    "Info.plist", "project.pbxproj", "contents.xcworkspacedata",
+    "electron-builder.yml", "electron-builder.yaml", "tauri.conf.json",
+    "project.godot", "Chart.yaml", "kustomization.yaml",
+}
 
-def iter_source_files(source, limit=20000):
+
+def iter_source_files(source, limit=50000):
     """Файлы проекта без служебных каталогов (node_modules, bin, build и т.п.)."""
     source = Path(source)
     seen = 0
     for root, dirnames, filenames in os.walk(source):
-        dirnames[:] = [name for name in dirnames if name not in SKIP_SCAN_DIRS]
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in SKIP_SCAN_DIRS and not name.startswith("cmake-build-")
+        ]
         for name in filenames:
             yield Path(root) / name
             seen += 1
@@ -987,50 +1244,170 @@ def iter_source_files(source, limit=20000):
                 return
 
 
+def _read_text(path, limit=200000):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore")[:limit]
+    except OSError:
+        return ""
+
+
+def _marker_text(marker_paths, names, limit_files=12):
+    parts = []
+    for name in names:
+        for path in marker_paths.get(name, [])[:limit_files]:
+            parts.append(_read_text(path))
+    return "\n".join(parts).lower()
+
+
 def detect_project_profile(source):
-    """Определяет стек проекта: языки, тип (сайт, мобильное, десктоп, бэкенд)."""
+    """Определяет стек и тип приложения: мобильное, сайт, десктоп, сервер, игра.
+
+    Возвращает не только языки, но и то, какие из них проверит SonarQube,
+    какие — Semgrep, и какие останутся вне обоих инструментов.
+    """
     counts = {}
     markers = set()
+    marker_paths = {}
 
     for path in iter_source_files(source):
         suffix = path.suffix.lower()
+        name = path.name
         if suffix in DOTNET_SUFFIXES:
             markers.add(suffix)
-        if path.name in {
-            "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
-            "settings.gradle", "settings.gradle.kts", "AndroidManifest.xml",
-            "pubspec.yaml", "Package.swift", "go.mod", "Gemfile",
-            "composer.json", "requirements.txt", "pyproject.toml", "CMakeLists.txt",
-        }:
-            markers.add(path.name)
+            marker_paths.setdefault(suffix, []).append(path)
+        if name in MARKER_NAMES:
+            markers.add(name)
+            marker_paths.setdefault(name, []).append(path)
+        if name == "Dockerfile" or name.startswith("Dockerfile."):
+            markers.add("Dockerfile")
+            marker_paths.setdefault("Dockerfile", []).append(path)
+            counts["Docker"] = counts.get("Docker", 0) + 1
+        if name == "ProjectVersion.txt" and path.parent.name == "ProjectSettings":
+            markers.add("Unity")
         language = LANGUAGE_BY_SUFFIX.get(suffix)
         if language:
             counts[language] = counts.get(language, 0) + 1
 
     languages = sorted(counts, key=lambda item: counts[item], reverse=True)
     language_set = set(languages)
+
+    package_text = _marker_text(marker_paths, ["package.json"])
+    gradle_text = _marker_text(
+        marker_paths, ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+    )
+    dotnet_text = _marker_text(marker_paths, [".csproj", ".vbproj", ".sln", ".fsproj"])
+    python_text = _marker_text(marker_paths, ["requirements.txt", "pyproject.toml", "Pipfile"])
+
+    react_native = any(
+        token in package_text
+        for token in (
+            '"react-native"', '"expo"', '"@capacitor/core"', '"cordova"',
+            '"@ionic/react"', '"@ionic/angular"',
+        )
+    )
+    electron = (
+        any(token in package_text for token in ('"electron"', '"electron-builder"', '"electron-forge"'))
+        or "electron-builder.yml" in markers
+        or "electron-builder.yaml" in markers
+    )
+    tauri = "tauri.conf.json" in markers or '"@tauri-apps/api"' in package_text
+    web_framework = any(
+        token in package_text
+        for token in (
+            '"react-dom"', '"next"', '"vue"', '"@angular/core"', '"svelte"',
+            '"vite"', '"webpack"', '"parcel"', '"astro"', '"nuxt"',
+        )
+    )
+    android = (
+        "AndroidManifest.xml" in markers
+        or "com.android.application" in gradle_text
+        or "com.android.library" in gradle_text
+        or "android {" in gradle_text
+    )
+    flutter = "pubspec.yaml" in markers and "Dart" in language_set
+    apple = bool(language_set & {"Swift", "Objective-C"}) or bool(
+        markers & {"Package.swift", "project.pbxproj", "contents.xcworkspacedata"}
+    )
+    dotnet_mobile = any(token in dotnet_text for token in ("maui", "xamarin")) or bool(
+        re.search(r"net\d+(?:\.\d+)?-(?:android|ios|maccatalyst|tvos)", dotnet_text)
+    )
+    dotnet_desktop = any(
+        token in dotnet_text
+        for token in (
+            "<usewpf>true", "<usewindowsforms>true", "<outputtype>winexe",
+            "microsoft.net.sdk.windowsdesktop", "microsoft.net.sdk.windowsforms",
+            "avalonia", "winui", "uwp", "uno",
+        )
+    ) or bool(re.search(r"net\d+(?:\.\d+)?-windows", dotnet_text))
+    desktop_python = any(
+        token in python_text
+        for token in ("pyqt", "pyside", "tkinter", "kivy", "wxpython", "pygobject", "toga")
+    )
+    has_dotnet = bool(markers & DOTNET_SUFFIXES)
+    has_iac = "Dockerfile" in markers or "Terraform" in language_set or bool(
+        markers & {"Chart.yaml", "kustomization.yaml"}
+    )
+
     kinds = []
 
-    if "AndroidManifest.xml" in markers:
-        kinds.append("мобильное (Android)")
-    if "pubspec.yaml" in markers:
-        kinds.append("мобильное (Flutter)")
-    if language_set & {"Swift", "Objective-C"} or "Package.swift" in markers:
-        kinds.append("мобильное/десктоп (Apple)")
-    if markers & DOTNET_SUFFIXES:
-        kinds.append("десктоп/сервер (.NET)")
-    if language_set & {"JavaScript", "TypeScript", "Vue", "Svelte"} or (
-        "HTML" in language_set and "package.json" in markers
-    ):
-        kinds.append("сайт (веб)")
-    if language_set & {"Python", "PHP", "Go", "Ruby"} or markers & {
-        "go.mod", "Gemfile", "composer.json", "requirements.txt", "pyproject.toml"
-    }:
-        kinds.append("серверное приложение")
-    if language_set & {"Java", "Kotlin"} and "мобильное (Android)" not in kinds:
-        kinds.append("JVM (сервер/десктоп)")
+    def add(kind):
+        if kind not in kinds:
+            kinds.append(kind)
+
+    if flutter:
+        add("мобильное/кроссплатформенное (Flutter)")
+    if android:
+        add("мобильное (Android)")
+    if dotnet_mobile:
+        add("мобильное/кроссплатформенное (.NET MAUI/Xamarin)")
+    if react_native:
+        add("мобильное (React Native / Expo, Capacitor, Cordova)")
+    if apple:
+        add("мобильное/десктоп (Apple: iOS/macOS)")
+    if "Unity" in markers:
+        add("игра/десктоп (Unity)")
+    if "project.godot" in markers:
+        add("игра/десктоп (Godot)")
+    if electron:
+        add("десктоп (Electron)")
+    if tauri:
+        add("десктоп (Tauri)")
+    if dotnet_desktop:
+        add("десктоп (.NET: WPF/WinForms/Avalonia)")
+    if has_dotnet and not dotnet_mobile and not dotnet_desktop:
+        add("десктоп/сервер (.NET)")
+    if desktop_python:
+        add("десктоп (Python: Qt/Tkinter)")
     if "C/C++" in language_set:
-        kinds.append("десктоп/системное (C/C++)")
+        add("десктоп/системное (C/C++)")
+    if "Rust" in language_set and not tauri:
+        add("системное/серверное (Rust)")
+
+    if (
+        "HTML" in language_set
+        or "CSS" in language_set
+        or web_framework
+        or (
+            language_set & {"JavaScript", "TypeScript", "Vue", "Svelte"}
+            and not react_native
+            and not electron
+            and not tauri
+        )
+    ):
+        add("сайт (веб)")
+
+    if (
+        ("Python" in language_set and not desktop_python)
+        or language_set & {"PHP", "Go", "Ruby"}
+        or markers & {"go.mod", "Gemfile", "composer.json", "requirements.txt", "pyproject.toml"}
+    ):
+        add("серверное приложение")
+    if language_set & {"Java", "Kotlin"} and not android:
+        add("JVM (сервер/десктоп)")
+    if has_iac:
+        add("инфраструктура (IaC)")
+    if not kinds and language_set:
+        add("конфигурации и данные")
 
     return {
         "languages": counts,
@@ -1039,22 +1416,72 @@ def detect_project_profile(source):
         "unsupported": [
             language for language in languages if language not in COMMUNITY_LANGUAGES
         ],
-        "dotnet": bool(markers & DOTNET_SUFFIXES),
+        "semgrep_supported": [
+            language for language in languages if language in SEMGREP_LANGUAGES
+        ],
+        "semgrep_unsupported": [
+            language for language in languages if language not in SEMGREP_LANGUAGES
+        ],
+        "not_covered": [
+            language
+            for language in languages
+            if language not in COMMUNITY_LANGUAGES and language not in SEMGREP_LANGUAGES
+        ],
+        "dotnet": has_dotnet,
         "java_like": bool(language_set & {"Java", "Kotlin"}),
+        "android": android,
+        "apple": apple,
+        "mobile": bool(
+            flutter or android or dotnet_mobile or react_native or apple
+        ),
+        "desktop": bool(
+            electron or tauri or dotnet_desktop or desktop_python or "C/C++" in language_set
+            or "Rust" in language_set or "Unity" in markers or "project.godot" in markers
+        ),
     }
+
+
+def _profile_kinds(profile):
+    return " + ".join(profile.get("kinds") or []) or "тип не определён"
+
+
+def sonar_profile_summary(profile):
+    """Описание проекта для этапа SonarQube: только про SonarQube."""
+    sonar = ", ".join(profile.get("supported", [])[:8]) or "нет языков"
+    summary = f"{_profile_kinds(profile)}; SonarQube проверит: {sonar}"
+    if profile.get("unsupported"):
+        summary += (
+            "; SonarQube Community Edition не разбирает: "
+            + ", ".join(profile["unsupported"])
+            + " (эти языки проверит следующий этап)"
+        )
+    return summary
+
+
+def semgrep_profile_summary(profile):
+    """Описание проекта для этапа Semgrep: только про Semgrep."""
+    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or "нет языков"
+    summary = f"{_profile_kinds(profile)}; Semgrep проверит: {semgrep}"
+    if profile.get("not_covered"):
+        summary += "; вне проверки обоих инструментов: " + ", ".join(profile["not_covered"])
+    return summary
 
 
 def profile_summary(profile):
     """Короткое описание проекта для логов и прогресса проверки."""
-    kinds = " + ".join(profile["kinds"]) or "тип не определён"
-    supported = ", ".join(profile["supported"][:8]) or "нет поддерживаемых языков"
-    summary = f"{kinds}; SonarQube проверит: {supported}"
+    kinds = " + ".join(profile.get("kinds") or []) or "тип не определён"
+    sonar = ", ".join(profile.get("supported", [])[:8]) or "нет языков"
+    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or "нет языков"
+    summary = f"{kinds}; SonarQube проверит: {sonar}; Semgrep проверит: {semgrep}"
 
-    if profile["unsupported"]:
+    if profile.get("unsupported"):
         summary += (
-            "; не поддерживается в Community Edition: "
+            "; SonarQube Community Edition не разбирает: "
             + ", ".join(profile["unsupported"])
+            + " (эти языки проверяет Semgrep)"
         )
+    if profile.get("not_covered"):
+        summary += "; вне проверки обоих инструментов: " + ", ".join(profile["not_covered"])
     return summary
 
 
@@ -1075,8 +1502,8 @@ def scanner_error_details(log_text):
     return " | ".join(tail)[:600]
 
 
-def find_dotnet_target(source):
-    """Решение/проект .NET для сборки перед анализом C# и VB.NET."""
+def find_dotnet_targets(source):
+    """Цели .NET для сборки: решение, затем отдельные проекты C#/VB."""
     source = Path(source)
     targets = [
         path
@@ -1084,69 +1511,148 @@ def find_dotnet_target(source):
         if path.suffix.lower() in DOTNET_SUFFIXES
         and SKIP_SCAN_DIRS.isdisjoint(path.relative_to(source).parts[:-1])
     ]
-    return min(targets, key=lambda path: len(path.parts)) if targets else None
+    solutions = sorted(
+        (path for path in targets if path.suffix.lower() == ".sln"),
+        key=lambda path: len(path.parts),
+    )
+    projects = sorted(
+        (path for path in targets if path.suffix.lower() in {".csproj", ".vbproj"}),
+        key=lambda path: len(path.parts),
+    )
+    ordered = []
+    if solutions:
+        ordered.append(solutions[0])
+    for path in projects:
+        if path not in ordered:
+            ordered.append(path)
+    return ordered
 
 
-def run_dotnet_scanner(source, project_key, sonar_url, sonar_token, exclusions, output):
+def find_dotnet_target(source):
+    """Решение/проект .NET для сборки перед анализом C# и VB.NET."""
+    targets = find_dotnet_targets(source)
+    return targets[0] if targets else None
+
+
+def run_dotnet_scanner(
+    source,
+    project_key,
+    sonar_url,
+    sonar_token,
+    exclusions,
+    output,
+    cancel_event=None,
+    work_dir=None,
+):
     """Сборка .NET и анализ C#/VB через Scanner for MSBuild.
 
-    Без сборки Roslyn-анализатор вообще не запускается, поэтому для десктопных и
-    серверных .NET-проектов сканер для MSBuild — единственный рабочий путь.
+    Пробует решение, затем отдельные проекты: мобильные MAUI/Xamarin и
+    десктопные WPF/WinForms часто не собираются целиком на Linux, но их
+    библиотечные проекты собираются и проверяются. EnableWindowsTargeting
+    разрешает сборку Windows-целей без Windows SDK.
     """
-    target = find_dotnet_target(source)
-    if target is None:
+    source = Path(source)
+    targets = find_dotnet_targets(source)
+    if not targets:
         return None
 
-    source = Path(source)
-    log(f"🧪 .NET-проект: {target.relative_to(source)} — сборка и анализ через Scanner for MSBuild")
     common = [
         f"/k:{project_key}",
         f"/n:{project_key}",
         f"/d:sonar.host.url={sonar_url}",
         f"/d:sonar.token={sonar_token}",
         "/d:sonar.scm.disabled=true",
+        "/d:sonar.sourceEncoding=UTF-8",
         # Предупреждения компилятора (CS8618, CA1822 и т.п.) — не технический долг:
         # в дашборд должны попадать правила SonarQube, а не сообщения Roslyn.
         "/d:sonar.cs.roslyn.ignoreIssues=true",
         f"/d:sonar.exclusions={exclusions}",
     ]
-    commands = [
-        ["dotnet", "sonarscanner", "begin", *common],
-        ["dotnet", "build", str(target), "--nologo"],
-        ["dotnet", "sonarscanner", "end", f"/d:sonar.token={sonar_token}"],
-    ]
+    if work_dir:
+        common.append(f"/d:sonar.working.directory={work_dir}")
 
-    result = None
-    for command in commands:
-        log("   " + " ".join(command))
-        result = subprocess.run(
-            command,
-            cwd=str(source),
-            check=False,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        if result.returncode != 0:
-            log("⚠️  Сборка .NET не удалась — C#/VB останутся без анализа, продолжаю остальные файлы")
-            return result
-    return result
+    last_result = None
+    for target in targets[:8]:
+        try:
+            relative = target.relative_to(source)
+        except ValueError:
+            relative = target
+        log(f"🧪 .NET-проект: {relative} — сборка и анализ через Scanner for MSBuild")
+        build_command = [
+            "dotnet",
+            "build",
+            str(target),
+            "--nologo",
+            "-p:EnableWindowsTargeting=true",
+        ]
+        commands = [
+            ("begin", ["dotnet", "sonarscanner", "begin", *common]),
+            ("build", build_command),
+            ("end", ["dotnet", "sonarscanner", "end", f"/d:sonar.token={sonar_token}"]),
+        ]
+
+        begun = False
+        build_result = None
+        for stage, command in commands:
+            _check_cancel(cancel_event)
+            log("   " + " ".join(command))
+            result = run_process(
+                command,
+                cancel_event=cancel_event,
+                cwd=str(source),
+                check=False,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            last_result = result
+            if stage == "begin":
+                if result.returncode != 0:
+                    break
+                begun = True
+            elif stage == "build":
+                build_result = result
+            elif stage == "end" and (build_result is None or build_result.returncode != 0):
+                log(f"⚠️  Сборка {relative} не удалась — пробую следующий проект .NET")
+
+        if (
+            begun
+            and build_result is not None
+            and build_result.returncode == 0
+            and last_result is not None
+            and last_result.returncode == 0
+        ):
+            return last_result
+
+    log("⚠️  Ни один .NET-проект не собрался — C#/VB проверит Semgrep, остальные файлы — sonar-scanner")
+    return last_result
 
 
-def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
+def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=None):
     """Анализирует проект: .NET — через Scanner for MSBuild, остальное — sonar-scanner."""
+    _check_cancel(cancel_event)
     source = Path(source).resolve()
     # Хвосты прерванного скана (.scannerwork/.sonartmp) ломают следующий запуск.
     shutil.rmtree(source / ".scannerwork", ignore_errors=True)
+    work_dir = sonar_working_directory(project_key)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
     profile = detect_project_profile(source)
-    log(f"🧩 Тип проекта: {profile_summary(profile)}")
+    log(f"🧩 Тип проекта: {sonar_profile_summary(profile)}")
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
         exclusions = list(SCAN_EXCLUSIONS)
 
         if profile["dotnet"] and shutil.which("dotnet") and shutil.which("sonar-scanner"):
             dotnet_result = run_dotnet_scanner(
-                source, project_key, sonar_url, sonar_token, ",".join(exclusions), output
+                source,
+                project_key,
+                sonar_url,
+                sonar_token,
+                ",".join(exclusions),
+                output,
+                cancel_event=cancel_event,
+                work_dir=work_dir,
             )
             if dotnet_result is not None and dotnet_result.returncode == 0:
                 # Scanner for MSBuild сам запускает полный анализ (C#/VB + веб).
@@ -1157,7 +1663,7 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
                 sys.stdout.write(output.read())
                 sys.stdout.flush()
 
-                task_id = read_ce_task_id(source)
+                task_id = read_ce_task_id(source, work_dir)
                 if task_id:
                     log(f"   Задача SonarQube: {task_id}")
                 return task_id
@@ -1171,6 +1677,7 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
             "-Dsonar.sourceEncoding=UTF-8",
             "-Dsonar.scm.disabled=true",
             f"-Dsonar.exclusions={','.join(exclusions)}",
+            f"-Dsonar.working.directory={work_dir}",
         ]
 
         if profile["java_like"]:
@@ -1184,8 +1691,9 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
         scanner = shutil.which("sonar-scanner")
         if scanner:
             log("🧪 Запуск sonar-scanner...")
-            result = subprocess.run(
+            result = run_process(
                 [scanner, *parameters],
+                cancel_event=cancel_event,
                 cwd=str(source),
                 check=False,
                 stdout=output,
@@ -1215,8 +1723,9 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
                 *parameters,
             ]
             log("🧪 Запуск sonar-scanner через Docker...")
-            result = subprocess.run(
+            result = run_process(
                 command,
+                cancel_event=cancel_event,
                 check=False,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -1236,7 +1745,7 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token):
             raise PipelineError(f"sonar-scanner завершился с ошибкой: {details}")
         raise PipelineError("sonar-scanner завершился с ошибкой — смотрите вывод выше.")
 
-    task_id = read_ce_task_id(source)
+    task_id = read_ce_task_id(source, work_dir)
     if task_id:
         log(f"   Задача SonarQube: {task_id}")
     return task_id
@@ -1255,21 +1764,40 @@ def process_with_sonar(args, source):
             "Запустите: docker compose up -d sonarqube"
         )
 
+    sonar_error = None
     if not args.skip_scan:
-        task_id = run_sonar_scanner(source, args.project_key, sonar_url, args.sonar_token)
-        wait_for_computation(
-            args.project_key, sonar_url, args.sonar_token, args.scan_timeout, task_id
-        )
+        try:
+            task_id = run_sonar_scanner(source, args.project_key, sonar_url, args.sonar_token)
+            wait_for_computation(
+                args.project_key, sonar_url, args.sonar_token, args.scan_timeout, task_id
+            )
+        except PipelineError as exc:
+            # Открытая SonarQube не разбирает часть стеков (Swift, Dart, C/C++ и др.).
+            # Не прерываем проверку: Semgrep проверит проект сам.
+            sonar_error = str(exc)
+            log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
 
-    payload = collect_sonar_data(
-        args.project_key,
-        sonar_url,
-        args.sonar_token,
-        source=source,
-        repo_url=getattr(args, "repo", "") or "",
-        branch=getattr(args, "branch", None),
-        token=getattr(args, "git_token", "") or "",
-    )
+    common = {
+        "source": source,
+        "repo_url": getattr(args, "repo", "") or "",
+        "branch": getattr(args, "branch", None),
+        "token": getattr(args, "git_token", "") or "",
+    }
+    if sonar_error:
+        payload = write_empty_sonar_data(
+            args.project_key, sonar_url, sonar_error, **common
+        )
+    else:
+        try:
+            payload = collect_sonar_data(
+                args.project_key, sonar_url, args.sonar_token, **common
+            )
+        except PipelineError as exc:
+            sonar_error = str(exc)
+            log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
+            payload = write_empty_sonar_data(
+                args.project_key, sonar_url, sonar_error, **common
+            )
 
     try:
         run_semgrep(source, project_key=args.project_key)
@@ -1373,15 +1901,24 @@ def sorted_issues(data):
     return sorted(list((data or {}).get("issues") or []), key=_semgrep_issue_key)
 
 
-def run_semgrep(source, output_path=SEMGREP_DATA_PATH, project_key=None, config=None, timeout=DEFAULT_TIMEOUT):
+def run_semgrep(
+    source,
+    output_path=SEMGREP_DATA_PATH,
+    project_key=None,
+    config=None,
+    timeout=DEFAULT_TIMEOUT,
+    cancel_event=None,
+):
     """Запускает Semgrep CE и сохраняет нормализованный JSON-отчёт.
 
     В контейнере semgrep и правила уже лежат в образе, поэтому при проверке
     инструмент и правила не скачиваются из сети.
     """
+    _check_cancel(cancel_event)
     source = Path(source).resolve()
     if not source.is_dir():
         raise PipelineError(f"Папка с кодом не найдена: {source}")
+    log(f"🧩 Тип проекта: {semgrep_profile_summary(detect_project_profile(source))}")
 
     config = str(config or semgrep_config_path())
     semgrep = shutil.which("semgrep")
@@ -1451,15 +1988,19 @@ def run_semgrep(source, output_path=SEMGREP_DATA_PATH, project_key=None, config=
 
     log(f"🛡️  Запуск Semgrep (правила: {config})...")
     try:
-        result = subprocess.run(
+        result = run_process(
             command,
+            cancel_event=cancel_event,
             cwd=run_cwd,
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
+    except JobCancelled:
+        raise
     except subprocess.TimeoutExpired as exc:
         raise PipelineError(f"Semgrep не завершился за {timeout} с") from exc
     except OSError as exc:
@@ -1491,6 +2032,8 @@ def run_semgrep(source, output_path=SEMGREP_DATA_PATH, project_key=None, config=
             item.get("line") or 0,
         )
     )
+    localize_semgrep_findings(findings)
+    _check_cancel(cancel_event)
 
     by_severity = {level: 0 for level in ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")}
     by_semgrep_severity = {level: 0 for level in ("ERROR", "WARNING", "INFO")}
@@ -1618,7 +2161,7 @@ def load_sonar_data(path=SONAR_DATA_PATH):
         raise PipelineError(f"Не удалось прочитать {path}: {exc}") from exc
 
 
-def build_analysis_prompt(data):
+def build_analysis_prompt(data, prioritization=None):
     """Формирует промпт, ответ на который разбирает дашборд."""
     metrics = {metric.get("key"): metric.get("value") for metric in data.get("metrics", [])}
 
@@ -1627,16 +2170,36 @@ def build_analysis_prompt(data):
         return fallback if value in (None, "") else value
 
     issues = sorted_issues(data)
+    priority_by_key = {}
+    for item in prioritization or []:
+        if not isinstance(item, dict):
+            continue
+        key = (str(item.get("file") or ""), item.get("line"))
+        priority_by_key.setdefault(key, item)
+    if priority_by_key:
+        def priority_order(issue):
+            component = str(issue.get("component", "?")).split(":")[-1]
+            item = priority_by_key.get((component, issue.get("line")))
+            return item.get("rank") if item and item.get("rank") else 10**6
+
+        issues = sorted(issues, key=priority_order)
     semgrep_summary = data.get("semgrep") if isinstance(data.get("semgrep"), dict) else {}
     lines = []
     for issue in issues[:MAX_ISSUES]:
         component = str(issue.get("component", "?")).split(":")[-1]
         source = issue.get("source")
         source_note = f", источник: {source}" if source else ""
+        priority = priority_by_key.get((component, issue.get("line")))
+        priority_note = ""
+        if priority:
+            priority_note = (
+                f", приоритет ML: {priority.get('level', '—')} "
+                f"{priority.get('score', '—')}/100"
+            )
         lines.append(
             f"- [{issue.get('severity', 'UNKNOWN')}] {issue.get('type', 'ISSUE')} "
             f"в {component}:{issue.get('line', '?')}: {issue.get('message', 'Без описания')} "
-            f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort') or 'неизвестно'}{source_note})"
+            f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort') or 'неизвестно'}{priority_note}{source_note})"
         )
 
     if not lines:
@@ -1665,9 +2228,9 @@ def build_analysis_prompt(data):
 {chr(10).join(lines)}{truncated}
 
 Задачи:
-1. Объясни каждую проблему простым человеческим языком: что не так и почему это важно.
-2. Расположи проблемы по важности — от самых критичных к менее важным, учитывая severity, тип и влияние на бизнес.
-3. Для каждой проблемы дай краткую рекомендацию по исправлению.
+1. Объясни каждый пункт техдолга простым человеческим языком: что не так, чем это грозит и почему это важно.
+2. Расположи проблемы по важности — от самых критичных к менее важным. Учитывай приоритет ML из списка, severity, тип и влияние на бизнес.
+3. Для каждой проблемы предложи конкретный рефакторинг: что изменить в коде, на что заменить или как переписать, как проверить результат.
 
 Ответ оформи строго по шаблону, без вступлений и выводов:
 
@@ -1680,13 +2243,13 @@ def build_analysis_prompt(data):
 1. **<ТИП> в <файл>:<строка>** *(критичная / средняя / низкая важность)*
    Причина: ...
 
-### 3. Рекомендации по устранению каждой проблемы:
+### 3. Рекомендации по рефакторингу каждой проблемы:
 - **Для <ТИП> в <файл>:<строка>:** ...
 
 Значения ТИП, файл и строку бери ровно такими, как в списке проблем."""
 
 
-def ask_gigachat(prompt, credentials, model, attempts=3):
+def ask_gigachat(prompt, credentials, model, attempts=3, timeout=None, cancel_event=None):
     """Запрос к GigaChat с длинным таймаутом и повторами.
 
     SDK по умолчанию ждёт ответ 30 секунд, а разбор большого отчёта GigaChat
@@ -1696,11 +2259,15 @@ def ask_gigachat(prompt, credentials, model, attempts=3):
     from gigachat import GigaChat
     from gigachat.models import Chat, Messages, MessagesRole
 
-    timeout = float(read_setting("GIGACHAT_TIMEOUT", "300") or 300)
+    if timeout is None:
+        timeout = float(read_setting("GIGACHAT_TIMEOUT", "300") or 300)
+    timeout = float(timeout)
     last_error = None
 
     for attempt in range(1, attempts + 1):
-        try:
+        _check_cancel(cancel_event)
+
+        def request():
             with GigaChat(
                 credentials=credentials,
                 model=model,
@@ -1713,6 +2280,11 @@ def ask_gigachat(prompt, credentials, model, attempts=3):
                     messages=[Messages(role=MessagesRole.USER, content=prompt)],
                 )
                 return client.chat(chat).choices[0].message.content
+
+        try:
+            return _call_with_cancel(request, cancel_event)
+        except JobCancelled:
+            raise
         except Exception as exc:  # сеть, таймауты, авторизация, лимиты GigaChat
             last_error = exc
             if attempt < attempts:
@@ -1721,11 +2293,335 @@ def ask_gigachat(prompt, credentials, model, attempts=3):
                     f"⚠️  GigaChat не ответил (попытка {attempt} из {attempts}): {exc}. "
                     f"Повтор через {pause} с"
                 )
-                time.sleep(pause)
+                _wait_cancel(cancel_event, pause)
 
     raise PipelineError(
         f"GigaChat не ответил за {int(timeout)} с (попыток: {attempts}): {last_error}"
     )
+
+
+CWE_TITLES_RU = {
+    "CWE-16": "Ошибки конфигурации",
+    "CWE-22": "Обход пути",
+    "CWE-78": "Внедрение команд операционной системы",
+    "CWE-79": "Межсайтовый скриптинг (XSS)",
+    "CWE-89": "Внедрение SQL-кода",
+    "CWE-90": "Внедрение LDAP",
+    "CWE-94": "Внедрение кода",
+    "CWE-95": "Внедрение через eval",
+    "CWE-113": "Разделение HTTP-ответа",
+    "CWE-120": "Копирование в буфер без проверки размера",
+    "CWE-200": "Раскрытие конфиденциальной информации",
+    "CWE-203": "Наблюдаемая разница в ответах",
+    "CWE-208": "Атака по времени",
+    "CWE-209": "Раскрытие информации в сообщениях об ошибках",
+    "CWE-285": "Некорректная авторизация",
+    "CWE-287": "Некорректная аутентификация",
+    "CWE-295": "Некорректная проверка сертификата",
+    "CWE-306": "Отсутствие аутентификации",
+    "CWE-307": "Отсутствие защиты от перебора",
+    "CWE-311": "Отсутствие шифрования конфиденциальных данных",
+    "CWE-312": "Хранение конфиденциальных данных в открытом виде",
+    "CWE-319": "Передача данных в открытом виде",
+    "CWE-327": "Использование сломанного или рискованного криптоалгоритма",
+    "CWE-328": "Использование слабого хеша",
+    "CWE-330": "Недостаточная случайность значений",
+    "CWE-338": "Слабый генератор псевдослучайных чисел",
+    "CWE-346": "Ошибка проверки источника (origin)",
+    "CWE-352": "Подделка межсайтовых запросов (CSRF)",
+    "CWE-362": "Состояние гонки",
+    "CWE-384": "Фиксация сессии",
+    "CWE-400": "Неограниченное потребление ресурсов",
+    "CWE-434": "Неограниченная загрузка файлов",
+    "CWE-444": "Контрабанда HTTP-запросов",
+    "CWE-477": "Использование устаревшей функции",
+    "CWE-489": "Активный отладочный код",
+    "CWE-502": "Десериализация недоверенных данных",
+    "CWE-521": "Слабые требования к паролям",
+    "CWE-522": "Недостаточная защита учётных данных",
+    "CWE-532": "Попадание конфиденциальных данных в журналы",
+    "CWE-601": "Открытый редирект",
+    "CWE-611": "Обработка внешних сущностей XML (XXE)",
+    "CWE-614": "Cookie без флага Secure",
+    "CWE-643": "Внедрение XPath",
+    "CWE-676": "Использование потенциально опасной функции",
+    "CWE-732": "Неверное назначение прав доступа",
+    "CWE-749": "Опасный доступный метод или функция",
+    "CWE-759": "Хеширование пароля без соли",
+    "CWE-760": "Предсказуемая соль при хешировании пароля",
+    "CWE-770": "Выделение ресурсов без ограничений",
+    "CWE-798": "Жёстко заданные учётные данные",
+    "CWE-863": "Неверная авторизация",
+    "CWE-915": "Неконтролируемое изменение свойств объекта (mass assignment)",
+    "CWE-918": "Подделка запросов на стороне сервера (SSRF)",
+    "CWE-926": "Некорректный экспорт компонентов Android-приложения",
+    "CWE-942": "Разрешающая политика CORS",
+    "CWE-1004": "Cookie без флага HttpOnly",
+    "CWE-1236": "Внедрение формул в CSV",
+    "CWE-1275": "Cookie с небезопасным SameSite",
+    "CWE-1333": "Неэффективная сложность регулярного выражения (ReDoS)",
+}
+
+OWASP_TITLES_RU = {
+    "A01:2021": "Нарушение контроля доступа",
+    "A02:2021": "Ошибки криптографии",
+    "A03:2021": "Внедрение (инъекции)",
+    "A04:2021": "Небезопасный дизайн",
+    "A05:2021": "Ошибки конфигурации безопасности",
+    "A06:2021": "Уязвимые и устаревшие компоненты",
+    "A07:2021": "Ошибки идентификации и аутентификации",
+    "A08:2021": "Нарушения целостности программного обеспечения и данных",
+    "A09:2021": "Ошибки журналирования и мониторинга",
+    "A10:2021": "Подделка запросов на стороне сервера (SSRF)",
+}
+
+SEMGREP_RULE_MESSAGE_FALLBACKS = {
+    "exported_activity": (
+        "Приложение экспортирует activity. Любое приложение на устройстве может "
+        "запустить её и получить доступ к данным или действиям приложения. "
+        "Убедитесь, что у экспортированных компонентов нет лишних прав доступа."
+    ),
+    "mass-assignment": (
+        "В коде возможна массовая подмена свойств (mass assignment). "
+        "Злоумышленник может добавить лишние поля в запрос и изменить объект "
+        "приложения. Разрешайте только ожидаемые поля явно."
+    ),
+    "detect-non-literal-regexp": (
+        "RegExp() создаётся из аргумента функции. Злоумышленник может вызвать "
+        "отказ в обслуживании (ReDoS): регулярное выражение заблокирует основной "
+        "поток. Используйте проверенный шаблон или экранируйте ввод."
+    ),
+}
+
+CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+CWE_LINE_RE = re.compile(r"^(CWE-\d+)\s*:?\s*(.*)$", re.I)
+OWASP_LINE_RE = re.compile(r"^(A\d{2}:\d{4})\s*[-—:]?\s*(.*)$", re.I)
+
+
+def has_russian(text):
+    return bool(CYRILLIC_RE.search(str(text or "")))
+
+
+def localize_known_text(text):
+    """Локальный перевод известных CWE, OWASP и строк без обращения к сети."""
+    value = str(text or "").strip()
+    if not value or has_russian(value):
+        return value
+    cwe = CWE_LINE_RE.match(value)
+    if cwe:
+        title = CWE_TITLES_RU.get(cwe.group(1).upper())
+        if title:
+            return f"{cwe.group(1).upper()}: {title}"
+    owasp = OWASP_LINE_RE.match(value)
+    if owasp:
+        title = OWASP_TITLES_RU.get(owasp.group(1).upper())
+        if title:
+            return f"{owasp.group(1).upper()} — {title}"
+    return None
+
+
+def fallback_semgrep_rule_message(rule, message):
+    """Русская формулировка для известных правил, если GigaChat недоступен."""
+    if has_russian(message):
+        return message
+    rule_text = str(rule or "").lower()
+    for needle, text in SEMGREP_RULE_MESSAGE_FALLBACKS.items():
+        if needle in rule_text:
+            return text
+    return None
+
+
+def _load_translation_cache(path=TRANSLATION_CACHE_PATH):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_translation_cache(cache, path=TRANSLATION_CACHE_PATH):
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def extract_json_array(text):
+    """Достаёт JSON-массив из ответа GigaChat."""
+    if not text:
+        return None
+    cleaned = str(text).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start == -1 or end <= start:
+        return None
+    try:
+        value = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def _translate_chunk_via_gigachat(texts, credentials, model, timeout=45):
+    numbered = "\n".join(f"{index + 1}. {text}" for index, text in enumerate(texts))
+    prompt = f"""Переведи на русский язык текст анализа кода.
+
+Требования:
+- пиши по-русски, кратко и понятно;
+- сохраняй технические имена, названия файлов, правил, CWE, OWASP и числа без изменений;
+- не добавляй пояснений и markdown.
+
+Строки для перевода:
+{numbered}
+
+Верни строго JSON-массив строк в том же порядке, например: ["перевод 1", "перевод 2"]."""
+    answer = ask_gigachat(prompt, credentials, model, attempts=1, timeout=timeout)
+    values = extract_json_array(answer)
+    if not isinstance(values, list) or len(values) != len(texts):
+        return None
+    translated = []
+    for value in values:
+        text = str(value or "").strip()
+        translated.append(text)
+    return translated if all(translated) else None
+
+
+def translate_texts_to_russian(texts, credentials=None, model=None):
+    """Переводит тексты анализа на русский. Ошибки перевода не валят пайплайн."""
+    credentials = (
+        credentials
+        if credentials is not None
+        else read_setting("GIGACHAT_CREDENTIALS")
+    )
+    model = model or read_setting("GIGACHAT_MODEL", DEFAULT_GIGACHAT_MODEL)
+    unique = []
+    for raw in texts or []:
+        text = str(raw or "").strip()
+        if text and text not in unique:
+            unique.append(text)
+
+    cache = _load_translation_cache()
+    result = {}
+    pending = []
+    cache_changed = False
+    for text in unique:
+        if has_russian(text):
+            result[text] = text
+            continue
+        if text in cache and has_russian(cache[text]):
+            result[text] = cache[text]
+            continue
+        known = localize_known_text(text)
+        if known:
+            result[text] = known
+            cache[text] = known
+            cache_changed = True
+            continue
+        pending.append(text)
+
+    if pending and credentials:
+        chunk_size = 20
+        for start in range(0, len(pending), chunk_size):
+            chunk = pending[start : start + chunk_size]
+            try:
+                translated = _translate_chunk_via_gigachat(chunk, credentials, model)
+            except Exception as exc:  # перевод не должен останавливать анализ
+                log(f"⚠️  Не удалось перевести тексты через GigaChat: {exc}")
+                translated = None
+            if not translated:
+                continue
+            for source, value in zip(chunk, translated):
+                if has_russian(value):
+                    result[source] = value
+                    cache[source] = value
+                    cache_changed = True
+
+    if cache_changed:
+        _save_translation_cache(cache)
+
+    for text in unique:
+        result.setdefault(text, text)
+    return result
+
+
+def localize_semgrep_findings(findings, credentials=None, model=None):
+    """Переводит сообщения, CWE и OWASP в находках Semgrep."""
+    findings = [item for item in (findings or []) if isinstance(item, dict)]
+    texts = []
+    for finding in findings:
+        texts.append(finding.get("message"))
+        texts.extend(finding.get("cwe") or [])
+        texts.extend(finding.get("owasp") or [])
+    mapping = translate_texts_to_russian(texts, credentials, model)
+
+    for finding in findings:
+        original = str(finding.get("message") or "").strip()
+        translated = mapping.get(original) or localize_known_text(original)
+        if not translated or not has_russian(translated):
+            translated = fallback_semgrep_rule_message(finding.get("rule"), original)
+        if translated and has_russian(translated) and translated != original:
+            finding.setdefault("message_original", original)
+            finding["message"] = translated
+
+        for field in ("cwe", "owasp"):
+            values = finding.get(field)
+            if not isinstance(values, list):
+                continue
+            localized = []
+            changed = False
+            for item in values:
+                source = str(item)
+                translated = mapping.get(source) or localize_known_text(source)
+                if translated and has_russian(translated) and translated != source:
+                    changed = True
+                    localized.append(translated)
+                else:
+                    localized.append(source)
+            if changed:
+                finding.setdefault(f"{field}_original", list(values))
+                finding[field] = localized
+    return findings
+
+
+def localize_semgrep_payload(payload, credentials=None, model=None):
+    if isinstance(payload, dict):
+        localize_semgrep_findings(payload.get("findings") or [], credentials, model)
+    return payload
+
+
+def localize_sonar_issues(issues, credentials=None, model=None):
+    """Переводит сообщения проблем SonarQube на русский."""
+    issues = [item for item in (issues or []) if isinstance(item, dict)]
+    targets = [item for item in issues if item.get("source") != "semgrep"]
+    mapping = translate_texts_to_russian(
+        [item.get("message") for item in targets], credentials, model
+    )
+    for issue in targets:
+        original = str(issue.get("message") or "").strip()
+        translated = mapping.get(original)
+        if translated and has_russian(translated) and translated != original:
+            issue.setdefault("message_original", original)
+            issue["message"] = translated
+    return issues
+
+
+def localize_sonar_payload(payload, credentials=None, model=None):
+    if isinstance(payload, dict):
+        issues = payload.get("issues") or []
+        localize_sonar_issues(issues, credentials, model)
+        semgrep_issues = [
+            item
+            for item in issues
+            if isinstance(item, dict) and item.get("source") == "semgrep"
+        ]
+        localize_semgrep_findings(semgrep_issues, credentials, model)
+    return payload
 
 
 def explain_and_rank_with_gigachat(
@@ -1733,10 +2629,21 @@ def explain_and_rank_with_gigachat(
     output_path=GIGACHAT_REPORT_PATH,
     credentials="",
     model=DEFAULT_GIGACHAT_MODEL,
+    cancel_event=None,
 ):
     """Отправляет проблемы в GigaChat и сохраняет объяснения, ранжирование и рекомендации."""
+    _check_cancel(cancel_event)
     data = load_sonar_data(sonar_data_path)
-    prompt = build_analysis_prompt(data)
+    prioritization = None
+    roadmap_path = Path(ROADMAP_PATH)
+    if roadmap_path.is_file():
+        try:
+            saved_roadmap = json.loads(roadmap_path.read_text(encoding="utf-8"))
+            if isinstance(saved_roadmap, dict):
+                prioritization = saved_roadmap.get("prioritization")
+        except (OSError, json.JSONDecodeError):
+            prioritization = None
+    prompt = build_analysis_prompt(data, prioritization)
 
     if not credentials:
         raise PipelineError(
@@ -1751,7 +2658,8 @@ def explain_and_rank_with_gigachat(
         ) from exc
 
     log(f"🤖 Отправка {min(len(data.get('issues') or []), MAX_ISSUES)} проблем в GigaChat ({model})...")
-    result = ask_gigachat(prompt, credentials, model)
+    result = ask_gigachat(prompt, credentials, model, cancel_event=cancel_event)
+    _check_cancel(cancel_event)
 
     if not result:
         raise PipelineError("GigaChat вернул пустой ответ.")
@@ -2121,7 +3029,7 @@ def normalize_roadmap(payload, prioritization):
     return {"summary": str(raw.get("summary") or ""), "phases": phases}
 
 
-def persist_roadmap(prioritization, roadmap, model="", source="gigachat", output_path=ROADMAP_PATH):
+def persist_roadmap(prioritization, roadmap, model="", source="gigachat", output_path=ROADMAP_PATH, ml_info=None):
     payload = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "model": model,
@@ -2129,10 +3037,52 @@ def persist_roadmap(prioritization, roadmap, model="", source="gigachat", output
         "prioritization": prioritization,
         "roadmap": roadmap,
     }
+    if ml_info:
+        payload["ml"] = ml_info
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return payload
+
+
+def merge_ml_prioritization(ml_items, gigachat_items, issue_list):
+    """Берёт оценки ML-модели, а название и пояснение — из ответа GigaChat."""
+    gigachat_by_key = {}
+    for item in gigachat_items or []:
+        key = (str(item.get("file") or ""), item.get("line"), str(item.get("type") or ""))
+        gigachat_by_key.setdefault(key, item)
+
+    merged = []
+    for index, ml_item in enumerate(ml_items):
+        origin = issue_list[index] if index < len(issue_list) else {}
+        key = (ml_item["file"], ml_item["line"], ml_item["type"])
+        giga = gigachat_by_key.get(key) or {}
+        reason = ml_item["reason"]
+        if giga.get("reason"):
+            reason = f"{reason} GigaChat: {giga['reason']}"
+        merged.append(
+            {
+                "type": ml_item["type"],
+                "file": ml_item["file"],
+                "line": ml_item["line"],
+                "title": giga.get("title") or ml_item["title"],
+                "severity": origin.get("severity", ml_item["severity"]),
+                "message": origin.get("message", ml_item["message"]),
+                "effort": origin.get("effort", ml_item["effort"]),
+                "technical_risk": ml_item["technical_risk"],
+                "business_criticality": ml_item["business_criticality"],
+                "score": ml_item["score"],
+                "level": ml_item["level"],
+                "reason": reason,
+                "source": origin.get("source") or ml_item.get("source") or "sonarqube",
+                "model": ml_item.get("model"),
+                "confidence": ml_item.get("confidence"),
+            }
+        )
+    merged.sort(key=lambda item: item["score"], reverse=True)
+    for rank, item in enumerate(merged, start=1):
+        item["rank"] = rank
+    return merged
 
 
 def prioritize_and_build_roadmap(
@@ -2140,33 +3090,72 @@ def prioritize_and_build_roadmap(
     output_path=ROADMAP_PATH,
     credentials="",
     model=DEFAULT_GIGACHAT_MODEL,
+    cancel_event=None,
+    model_path=None,
 ):
-    """GigaChat оценивает проблемы (риск × бизнес-критичность) и строит roadmap."""
+    """ML-модель оценивает риск × бизнес-критичность, GigaChat объясняет и строит roadmap."""
+    _check_cancel(cancel_event)
     data = load_sonar_data(sonar_data_path)
     if not (data.get("issues") or []):
         return persist_roadmap([], {"summary": "Проблем не найдено.", "phases": []}, model, "empty", output_path)
 
+    issue_list = issue_rows(data)
+    ml_model = priority_ml.load_model(model_path or PRIORITY_MODEL_PATH)
+    ml_items = priority_ml.predict_rows(ml_model, data, issue_list) if ml_model else []
+    ml_info = priority_ml.model_summary(ml_model) if ml_items else None
+    if ml_items:
+        log(
+            f"🤖 ML-модель оценила {len(ml_items)} проблем "
+            f"(расхождение с экспертом на проверке: {ml_info.get('disagreement_percent')}%)"
+        )
+
     source = "gigachat"
     parsed = None
     if not credentials:
-        log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты и roadmap считаются по правилам")
-        source = "rules"
+        if ml_items:
+            log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты считает ML-модель, roadmap по правилам")
+            source = "ml"
+        else:
+            log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты и roadmap считаются по правилам")
+            source = "rules"
     else:
         prompt = build_prioritization_prompt(data)
         try:
-            log(f"🧭 GigaChat оценивает приоритеты и строит roadmap ({model})...")
-            answer = ask_gigachat(prompt, credentials, model)
+            log(f"🧭 GigaChat объясняет приоритеты и строит roadmap ({model})...")
+            answer = ask_gigachat(prompt, credentials, model, cancel_event=cancel_event)
             parsed = extract_json_object(answer)
             if parsed is None:
-                log("⚠️  GigaChat вернул не JSON — приоритеты и roadmap считаются по правилам")
-                source = "rules"
+                if ml_items:
+                    log("⚠️  GigaChat вернул не JSON — приоритеты считает ML-модель, roadmap по правилам")
+                    source = "ml"
+                else:
+                    log("⚠️  GigaChat вернул не JSON — приоритеты и roadmap считаются по правилам")
+                    source = "rules"
+        except JobCancelled:
+            raise
         except PipelineError as exc:
-            log(f"⚠️  {exc} — приоритеты и roadmap считаются по правилам")
-            source = "rules"
+            if ml_items:
+                log(f"⚠️  {exc} — приоритеты считает ML-модель, roadmap по правилам")
+                source = "ml"
+            else:
+                log(f"⚠️  {exc} — приоритеты и roadmap считаются по правилам")
+                source = "rules"
 
-    prioritization = normalize_prioritization(parsed, data)
-    roadmap = normalize_roadmap(parsed, prioritization)
-    payload = persist_roadmap(prioritization, roadmap, model, source, output_path)
+    _check_cancel(cancel_event)
+    if ml_items:
+        gigachat_items = None
+        if parsed is not None and isinstance(parsed.get("prioritization"), list) and parsed.get("prioritization"):
+            gigachat_items = normalize_prioritization(parsed, data)
+        prioritization = merge_ml_prioritization(ml_items, gigachat_items, issue_list)
+        if parsed is not None:
+            source = "ml+gigachat"
+            roadmap = normalize_roadmap(parsed, prioritization)
+        else:
+            roadmap = fallback_roadmap(prioritization)
+    else:
+        prioritization = normalize_prioritization(parsed, data)
+        roadmap = normalize_roadmap(parsed, prioritization)
+    payload = persist_roadmap(prioritization, roadmap, model, source, output_path, ml_info=ml_info)
     log(
         f"✅ Приоритизация и roadmap сохранены: {output_path} "
         f"(проблем: {len(prioritization)}, фаз: {len(roadmap.get('phases') or [])}, источник: {source})"
@@ -2240,6 +3229,16 @@ def build_parser():
     explain.add_argument("--model", default=read_setting("GIGACHAT_MODEL", DEFAULT_GIGACHAT_MODEL), help="Модель GigaChat")
     explain.set_defaults(handler=cmd_explain)
 
+    train = subparsers.add_parser(
+        "train-priority",
+        help="Обучить ML-модель приоритизации (логистическая регрессия) на размеченных проверках",
+    )
+    train.add_argument("--data-dir", default=str(DATA_DIR), help="Папка с проектами и проверками")
+    train.add_argument("--model-out", default=str(PRIORITY_MODEL_PATH), help="Куда сохранить модель")
+    train.add_argument("--test-size", type=float, default=0.25, help="Доля проверочной выборки")
+    train.add_argument("--github-user", default=priority_ml.DEFAULT_GITHUB_USER, help="Пользователь GitHub для журнала открытых репозиториев")
+    train.set_defaults(handler=cmd_train_priority)
+
     pipeline = subparsers.add_parser("all", help="Полный пайплайн: clone -> SonarQube + Semgrep -> GigaChat")
     add_repo_arguments(pipeline)
     add_sonar_arguments(pipeline)
@@ -2299,11 +3298,31 @@ def cmd_explain(args):
         raise PipelineError(
             "Не задан GIGACHAT_CREDENTIALS. Добавьте ключ в .env (см. .env.example)."
         )
-    explain_and_rank_with_gigachat(args.input, args.output, credentials, args.model)
     try:
         prioritize_and_build_roadmap(args.input, ROADMAP_PATH, credentials, args.model)
     except PipelineError as exc:
         log(f"⚠️  Roadmap не построен: {exc}")
+    explain_and_rank_with_gigachat(args.input, args.output, credentials, args.model)
+
+
+def cmd_train_priority(args):
+    projects_dir = Path(args.data_dir) / "projects"
+    try:
+        payload = priority_ml.train_from_projects(
+            projects_dir=projects_dir,
+            output_path=Path(args.model_out),
+            test_size=args.test_size,
+            github_user=args.github_user,
+        )
+    except RuntimeError as exc:
+        raise PipelineError(str(exc)) from exc
+    metrics = payload.get("metrics") or {}
+    log(
+        f"✅ ML-модель обучена: {args.model_out} "
+        f"(примеров: {metrics.get('samples')}, "
+        f"расхождение с экспертом на проверке: {metrics.get('disagreement_percent')}%, "
+        f"источники: {', '.join(item.get('repo') for item in payload.get('sources') or [])})"
+    )
 
 
 def cmd_all(args):
@@ -2322,11 +3341,11 @@ def cmd_all(args):
         raise PipelineError(
             "Данные SonarQube и Semgrep собраны, но GIGACHAT_CREDENTIALS не задан — добавьте ключ в .env."
         )
-    explain_and_rank_with_gigachat(SONAR_DATA_PATH, GIGACHAT_REPORT_PATH, credentials, args.model)
     try:
         prioritize_and_build_roadmap(SONAR_DATA_PATH, ROADMAP_PATH, credentials, args.model)
     except PipelineError as exc:
         log(f"⚠️  Roadmap не построен: {exc}")
+    explain_and_rank_with_gigachat(SONAR_DATA_PATH, GIGACHAT_REPORT_PATH, credentials, args.model)
     log("🎉 Пайплайн завершён. Обновите дашборд: cd dashboard && npm run dev")
 
 

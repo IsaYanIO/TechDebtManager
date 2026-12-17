@@ -1165,6 +1165,22 @@
   background: #ddd6fe;
 }
 
+.check-progress .secondary {
+  align-self: flex-start;
+  color: #ddd8ff;
+  background: rgba(148, 122, 255, 0.16);
+  border: 1px solid rgba(148, 122, 255, 0.45);
+}
+
+.check-progress .secondary:hover:not(:disabled) {
+  background: rgba(148, 122, 255, 0.28);
+}
+
+.check-progress .secondary:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 /* Кружок загрузки: вращающееся кольцо. */
 .step-spinner {
   width: 22px;
@@ -2114,4 +2130,44 @@
     grid-column: 1 / -1;
     font-weight: 600;
   }
+}
+
+/* ---------- Вкладки проверок проекта ---------- */
+
+.run-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.run-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+
+.run-tab span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.run-tab:hover {
+  border-color: var(--accent);
+}
+
+.run-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.run-tab.active b {
+  color: var(--accent);
 }

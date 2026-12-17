@@ -36,12 +36,22 @@ TechDev/
 │   └── src/                      # React-приложение и окно проверки
 ├── requirements.txt
 ├── TOKENS.md                     # где получить SONAR_TOKEN, GigaChat, CloudPub, GIT_TOKEN
+├── docs/                         # материалы для вывода продукта на рынок
+│   ├── GTM.md                    # GTM-материалы: аудитория, тарифы, каналы, лендинг
+│   ├── UNIT_ECONOMICS.md         # юнит-экономика: расходы, LTV, CAC, сценарии
+│   └── ACCEPTANCE_ACT.md         # акт апробации для подписания партнёром
 ├── .env.example
 ├── data/                         # результаты, монтируется в контейнеры
 │   └── projects/                 # по папке на проект: runs/<время>/ на каждую проверку
 │                                 # + index.json со списком проверок
 └── workspace/                    # скачанный код репозиториев
 ```
+
+## Документы проекта
+
+- [docs/GTM.md](docs/GTM.md) — GTM-материалы: аудитория, ценностное предложение, тарифы, каналы продвижения, план вывода на рынок, текст лендинга и презентации.
+- [docs/UNIT_ECONOMICS.md](docs/UNIT_ECONOMICS.md) — юнит-экономика: расходы на клиента по тарифам, LTV, CAC, срок окупаемости и сценарии по числу клиентов.
+- [docs/ACCEPTANCE_ACT.md](docs/ACCEPTANCE_ACT.md) — акт апробации: результаты пилота по критериям и поля для подписи команды-партнёра.
 
 ## Запуск в Docker
 
@@ -166,9 +176,9 @@ docker compose start api
    при необходимости — ветку и токен для приватного репозитория.
 4. Нажмите **«Скачать и проверить»**.
 
-Окно покажет этапы: клонирование → проверка SonarQube и Semgrep → объяснение GigaChat → приоритизация и roadmap.
+Окно покажет этапы: клонирование → проверка SonarQube → проверка Semgrep → ML-приоритизация → объяснение каждого пункта и рефакторинг от GigaChat.
 
-После SonarQube пайплайн запускает Semgrep CE и сохраняет отдельный JSON-отчёт
+Этапы SonarQube и Semgrep идут по очереди: Semgrep CE стартует только после SonarQube. и сохраняет отдельный JSON-отчёт
 `semgrep_full_data.json`. Находки Semgrep добавляются в общий список проблем для GigaChat
 (с пометкой источника) и показываются в дашборде отдельной секцией.
 
@@ -177,12 +187,34 @@ docker compose start api
 Они сохраняются в `sonar_full_data.json` (поле `repo_metrics`), показываются в дашборде в разделе
 «Метрики репозитория» и помогают GigaChat оценить бизнес-критичность.
 
-После объяснений GigaChat отдельно запрашивает приоритизацию и roadmap модернизации:
-каждая проблема получает оценку риска (1–10), бизнес-критичности (1–10) и приоритет
-`риск × критичность` (1–100), а план работ разбивается на фазы. Результат сохраняется
-в `roadmap.json` рядом с отчётом проверки и показывается в дашборде в разделах
-«Приоритизация» и «Roadmap модернизации». Если GigaChat вернул не JSON, приоритеты
-и план строятся по тем же правилам без AI.
+Сначала приоритеты считает ML-модель (логистическая регрессия): каждая проблема получает
+оценку риска (1–10), бизнес-критичности (1–10) и приоритет `риск × критичность` (1–100).
+В самом конце работает GigaChat: объясняет каждый пункт техдолга простым языком,
+предлагает рефакторинг и строит roadmap модернизации по фазам. Объяснения сохраняются
+в `gigachat_explanations.txt`, а приоритеты и план — в `roadmap.json`; они показываются
+в дашборде в разделах «Приоритизация», «Roadmap модернизации» и в списке проблем.
+Если GigaChat вернул не JSON, roadmap строится по правилам, а приоритеты остаются за ML.
+Если модели ещё нет, приоритеты и план строятся по-старому — через GigaChat или правила.
+
+### ML-приоритизация (логистическая регрессия)
+
+- **Модель.** Мультиномиальная логистическая регрессия `scikit-learn` по четырём уровням
+  приоритета (`critical/high/medium/low`). Для каждого уровня считается средний технический
+  риск и бизнес-критичность; по вероятностям классов они усредняются, итог — `риск × критичность`
+  (1–100), уровень — по той же шкале.
+- **Признаки.** Severity и тип проблемы, источник (SonarQube/Semgrep), трудозатраты, файл
+  (тесты, интерфейс, глубина пути, число проблем в файле), метрики проекта (покрытие,
+  дублирование, долг, размер, баги, уязвимости) и активность репозитория за 90 дней.
+- **Обучение.** `python main.py train-priority` (в Docker: `docker compose run --rm pipeline train-priority`).
+  Модуль `priority_ml.py` собирает размеченные проверки из `data/projects/*/roadmap.json`
+  (источник `gigachat`/`expert`), в том числе открытые репозитории
+  https://github.com/IsaYanIO (HolidayKeeper, HolidayKeeper2), делит выборку на обучение и
+  проверку и сохраняет модель в `data/ml/priority_model.json` вместе с расхождением с экспертом.
+- **Прогноз.** Не требует scikit-learn: коэффициенты читаются из JSON. В пояснении к каждому
+  пункту указаны уверенность модели, оценка риска и критичности, главные факторы. Список
+  факторов — в `priority_ml.py` (`FEATURE_LABELS`). Модель обучена на 90 размеченных проблемах
+  из `IsaYanIO/HolidayKeeper` и `IsaYanIO/HolidayKeeper2`; расхождение с экспертной разметкой
+  на проверочной выборке пишется в `metrics.disagreement_percent` модели.
 По завершении появятся итоги: сколько проблем найдено, сколько критичных, баги,
 код-смеллы, покрытие, **сколько времени заняла вся проверка** и топ-3 проблемы
 с рекомендациями. Кнопка **«Открыть дашборд»** закрывает окно; данные на странице
@@ -192,6 +224,25 @@ docker compose start api
 SonarQube анализирует проект под ключом `<PROJECT_KEY>-<owner>-<repo>`, отчёты
 SonarQube и Semgrep сохраняются в `data/` и в папку проверки
 `data/projects/<проект>/runs/<время>/`.
+
+### Контроль SLA, повторы, вебхуки и расписание
+
+- **SLA ≤15 минут.** Время каждой проверки сравнивается с лимитом `CHECK_SLA_SECONDS`
+  (по умолчанию 900 с). В итогах проверки есть карточка «SLA ≤15 мин» (Да/Нет), а в
+  `data/projects/index.json` сохраняется поле `sla_met`. Если лимит превышен, в лог API
+  пишется предупреждение.
+- **Повторы при сбое сети.** Запросы к GitHub/GitLab API, архиву репозитория и SonarQube
+  повторяются до 3 раз с паузой 1,5 с и 3 с. Повторяются ошибки сети, `429` и `5xx`.
+- **Параллельные запросы к API.** Метрики репозитория (сведения, коммиты, участники,
+  PR/MR) запрашиваются одновременно в нескольких потоках.
+- **Вебхуки.** `POST /api/webhooks/github` и `POST /api/webhooks/gitlab` принимают событие
+  `push` и запускают проверку ветки. В настройках вебхука укажите URL
+  `https://<адрес дашборда>/api/webhooks/github` (или `gitlab`). Если задан
+  `WEBHOOK_SECRET`, проверяется подпись GitHub (`X-Hub-Signature-256`) или токен
+  GitLab (`X-Gitlab-Token`). Если проверка уже идёт, API отвечает `busy`.
+- **Расписание.** Файл `data/schedule.json` (или `GET/PUT /api/schedule` в API):
+  `{"enabled": true, "interval_minutes": 60, "repos": [{"repo_url": "...", "branch": null}]}`.
+  API раз в 30 с проверяет расписание и запускает проверку, когда проект свободен.
 
 ### 6. Пайплайн из командной строки
 
@@ -378,27 +429,33 @@ http://localhost:5173. Данные в dev-режиме отдаёт плаги�
 
 ## Какие проекты анализируются
 
-Пайплайн сам определяет стек по файлам репозитория и подбирает способ анализа:
+Пайплайн сам определяет тип приложения и языки по файлам репозитория и делит работу между двумя инструментами. SonarQube даёт метрики качества, долг и покрытие для поддерживаемых языков, Semgrep проверяет безопасность и типовые ошибки во всех остальных.
 
-| Тип проекта | Как анализируется |
-| --- | --- |
-| Сайты (JS/TS, HTML, CSS, Vue, Svelte) | `sonar-scanner` (Node.js установлен в образе) |
-| Десктоп/сервер .NET (C#, VB.NET) | `dotnet build` + Scanner for MSBuild (в образе .NET SDK 8 и `dotnet-sonarscanner` 10.4.1) |
-| Android и JVM (Java, Kotlin) | `sonar-scanner` по исходникам, без classpath |
-| Python, PHP, Go, Ruby, Scala, Groovy | `sonar-scanner` |
-| XML, SQL, JSON-конфиги | `sonar-scanner` |
+| Тип приложения | Что проверяет SonarQube | Что проверяет Semgrep |
+| --- | --- | --- |
+| Сайты и веб-интерфейсы (HTML, CSS, JS/TS, Vue, Svelte, React, Angular) | HTML, CSS, JS/TS, Vue, Svelte | JS/TS, Vue, HTML, React/Angular-правила, HTTP-ссылки |
+| Мобильные Android (Java, Kotlin) | Java, Kotlin, XML, Gradle-конфиги | Java, Kotlin, AndroidManifest.xml, WebView, TLS |
+| Мобильные Flutter / Dart | конфигурации и IaC | Dart, Info.plist, AndroidManifest.xml, TLS и WebView |
+| Мобильные и десктопные Apple (Swift, Objective-C) | конфигурации и IaC | Swift, Objective-C, Info.plist, Keychain, ATS |
+| Мобильные React Native / Expo / Capacitor / Cordova | JS/TS, HTML | JS/TS, AndroidManifest.xml, Info.plist, настройки WebView |
+| Десктоп .NET (WPF, WinForms, Avalonia, MAUI/Xamarin) | C#, VB.NET через `dotnet build` + Scanner for MSBuild | C#, VB.NET, конфиги, обход проверки сертификатов |
+| Десктоп Electron / Tauri | HTML, CSS, JS/TS | JS/TS, настройки Electron (`nodeIntegration`, `contextIsolation`, `webSecurity`), JSON/YAML |
+| Десктоп и системные C/C++ | конфигурации и IaC | C/C++: буферы, `system()`, опасные строковые функции |
+| Десктоп Python (Qt/Tkinter) и серверные Python, PHP, Go, Ruby, Scala | Python, PHP, Go, Ruby, Scala, Groovy | Python, PHP, Go, Ruby, Scala, IaC |
+| Rust | конфигурации и IaC | Rust, Cargo-конфиги, Terraform/Docker |
+| Инфраструктура (Docker, Terraform, Kubernetes) | IaC-плагин SonarQube | Dockerfile, Terraform, Kubernetes YAML, секреты |
 
-Ограничения открытой SonarQube Community Edition (именно она в compose):
+Если SonarQube Community Edition не может разобрать стек (Swift, Objective-C, Dart, C/C++, Rust) или сборка проекта не удалась, проверка не падает: SonarQube сохраняет пустой отчёт с причиной в поле `sonar_error`, а Semgrep продолжает анализ. Для .NET пайплайн сначала собирает решение, затем пробует отдельные проекты с `EnableWindowsTargeting=true` — так проверяются Windows- и кроссплатформенные проекты без Windows SDK.
 
-- C/C++, Swift/Objective-C, Dart/Flutter и Rust не анализируются — нужны коммерческие
-  издания; в сообщении проверки это пишется отдельной строкой;
-- Java/Kotlin/Android собираются без Android SDK, поэтому правила, которым нужен байткод
-  (`sonar.java.binaries`), пропускаются — анализ идёт по исходникам;
-- если сборка .NET падает (нет пакетов, другой SDK), C#/VB остаются без анализа,
-  проверка продолжается по остальным файлам и пишет предупреждение в журнал.
+Ограничения:
 
-Определённый стек виден в окне проверки на шаге «Проверка SonarQube», например:
-`десктоп/сервер (.NET) + сайт (веб); SonarQube проверит: HTML, C#, JavaScript, CSS`.
+- Java/Kotlin/Android собираются без Android SDK, поэтому правила, которым нужен байткод, пропускаются — анализ идёт по исходникам;
+- у открытой SonarQube нет анализаторов C/C++, Swift/Objective-C, Dart и Rust; эти языки закрывает Semgrep;
+- строки и метрики (ncloc, покрытие, техдолг) SonarQube считает только по своим языкам.
+
+Определённый стек виден в окне проверки и в итогах, например:
+`мобильное (Android); SonarQube проверит: XML, Kotlin; Semgrep проверит: XML, Kotlin` или
+`мобильное/кроссплатформенное (Flutter); SonarQube проверит: нет языков; Semgrep проверит: Dart; SonarQube Community Edition не разбирает: Dart (эти языки проверяет Semgrep)`.
 
 ## Semgrep: проверка безопасности кода
 
@@ -406,8 +463,12 @@ Semgrep Community Edition встроен вместо PT Application Inspector �
 схеме, что и SonarQube:
 
 1. Образ `docker/pipeline.Dockerfile` при сборке ставит `semgrep==1.189.0` из
-   `requirements.txt` и кладёт правила `p/default` в `/opt/semgrep-rules/default.yml`.
-   При проверке инструмент и правила не скачиваются из сети.
+   `requirements.txt`, кладёт правила `p/default` в `/opt/semgrep-rules/default.yml`
+   и правила для мобильных, десктопных и веб-приложений из
+   `docker/semgrep/app-types.yml` в `/opt/semgrep-rules/app-types.yml`.
+   При проверке инструмент и правила не скачиваются из сети. Правила `app-types.yml`
+   проверяют `AndroidManifest.xml`, `Info.plist`, Dart/Flutter, Swift/Objective-C,
+   Electron, .NET, C/C++ и веб-шаблоны.
 2. После сбора данных SonarQube пайплайн запускает `semgrep scan --json` по коду
    в `workspace/` и сохраняет нормализованный JSON-отчёт `data/semgrep_full_data.json`.
    В отчёте есть `summary` (число находок по уровням, число ошибок и файлов),
@@ -416,6 +477,11 @@ Semgrep Community Edition встроен вместо PT Application Inspector �
 3. Находки Semgrep добавляются в `data/sonar_full_data.json` в поле `issues` с
    `source: "semgrep"` и в `semgrep` (краткая сводка). GigaChat получает проблемы
    обоих инструментов и ранжирует их вместе.
+   Тексты находок Semgrep, сообщения проблем SonarQube, названия CWE и OWASP
+   переводятся на русский язык. Перевод делает GigaChat и сохраняет в кэш
+   `data/translations_ru.json`; известные правила и CWE имеют запасной русский
+   перевод и работают без сети. Исходный английский текст остаётся в поле
+   `message_original`.
 4. Отчёты сохраняются в `data/projects/<проект>/` и в каждую папку
    `runs/<время>/`, а дашборд показывает секцию «Semgrep» с находками и сводкой.
 

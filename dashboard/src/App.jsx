@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LEVELS, parseGigachatReport } from './gigachatReport';
+import {
+  LEVELS,
+  localizeCweText,
+  localizeFindingMessage,
+  parseGigachatReport,
+  semgrepSeverityLabel,
+  severityLabel,
+  typeLabel,
+} from './gigachatReport';
 import CheckDialog from './CheckDialog';
 import Login from './Login';
 import Account from './Account';
@@ -46,8 +54,9 @@ const FILTERS = [
   { id: 'low', label: 'Низко' },
 ];
 
-async function fetchPipelineFile(directory, name, { optional = false } = {}) {
-  const base = directory ? `${DATA_BASE}/projects/${encodeURIComponent(directory)}` : DATA_BASE;
+async function fetchPipelineFile(directory, name, { optional = false, run = null } = {}) {
+  let base = directory ? `${DATA_BASE}/projects/${encodeURIComponent(directory)}` : DATA_BASE;
+  if (run) base += `/runs/${encodeURIComponent(run)}`;
   const response = await fetch(`${base}/${name}`, { cache: 'no-store' });
   if (optional && response.status === 404) return null;
   if (!response.ok) {
@@ -84,15 +93,15 @@ async function prepareProject(project) {
   }
 }
 
-async function loadPipelineData(directory, { withReport = true } = {}) {
+async function loadPipelineData(directory, { withReport = true, run = null } = {}) {
   const [reportResponse, sonarResponse, semgrepResponse, roadmapResponse, comparisonResponse] = await Promise.all([
     withReport
-      ? fetchPipelineFile(directory, 'gigachat_explanations.txt', { optional: true })
+      ? fetchPipelineFile(directory, 'gigachat_explanations.txt', { optional: true, run })
       : null,
-    fetchPipelineFile(directory, 'sonar_full_data.json', { optional: true }),
-    fetchPipelineFile(directory, 'semgrep_full_data.json', { optional: true }),
-    fetchPipelineFile(directory, 'roadmap.json', { optional: true }),
-    fetchPipelineFile(directory, 'comparison.json', { optional: true }),
+    fetchPipelineFile(directory, 'sonar_full_data.json', { optional: true, run }),
+    fetchPipelineFile(directory, 'semgrep_full_data.json', { optional: true, run }),
+    fetchPipelineFile(directory, 'roadmap.json', { optional: true, run }),
+    fetchPipelineFile(directory, 'comparison.json', { optional: true, run }),
   ]);
 
   if (!sonarResponse) {
@@ -333,8 +342,10 @@ function FindingCard({ finding }) {
         {finding.sonar && (
           <p className="sonar">
             {finding.sonar.source === 'semgrep' ? 'Semgrep' : 'SonarQube'}:{' '}
-            <b>{finding.sonar.severity}</b> · правило {finding.sonar.rule}
-            {finding.sonar.semgrep_severity ? ` · ${finding.sonar.semgrep_severity}` : ''}
+            <b>{severityLabel(finding.sonar.severity)}</b> · правило {finding.sonar.rule}
+            {finding.sonar.semgrep_severity
+              ? ` · ${semgrepSeverityLabel(finding.sonar.semgrep_severity)}`
+              : ''}
             {finding.sonar.effort ? ` · ${finding.sonar.effort}` : ''}
           </p>
         )}
@@ -354,6 +365,8 @@ function App() {
   const [reloadKey, setReloadKey] = useState(0);
   const [projects, setProjects] = useState([]);
   const [activeDirectory, setActiveDirectory] = useState(null);
+  // Выбранная проверка проекта: null — последняя, иначе id из runs/<id>/.
+  const [selectedRun, setSelectedRun] = useState(null);
   const [historyEmpty, setHistoryEmpty] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [projectActionError, setProjectActionError] = useState('');
@@ -418,6 +431,7 @@ function App() {
       setHistoryEmpty(entries.length === 0);
       const project = entries[0] ?? null;
       setActiveDirectory(project?.directory ?? null);
+      setSelectedRun(null);
 
       // История пуста: не показываем оставшиеся в data/ файлы прошлых проверок.
       if (!project) {
@@ -470,6 +484,7 @@ function App() {
     async (directory) => {
       const project = projects.find((item) => item.directory === directory) ?? null;
       setActiveDirectory(directory);
+      setSelectedRun(null);
       setData(null);
       setError('');
       setProjectActionError('');
@@ -484,6 +499,29 @@ function App() {
       }
     },
     [projects],
+  );
+
+  // Переход по вкладке к одной из прошлых проверок проекта. Файлы проверки
+  // лежат в data/projects/<проект>/runs/<id>/; сравнение — в её comparison.json.
+  const selectRun = useCallback(
+    async (runId) => {
+      const project = projects.find((item) => item.directory === activeDirectory) ?? null;
+      const nextRun = runId || null;
+      setSelectedRun(nextRun);
+      setData(null);
+      setError('');
+      try {
+        setData(
+          await loadPipelineData(activeDirectory, {
+            withReport: true,
+            run: nextRun,
+          }),
+        );
+      } catch (err) {
+        setError(err.message);
+      }
+    },
+    [activeDirectory, projects],
   );
 
   // Полное удаление: папка проекта в data/projects, все проверки, скачанный код
@@ -616,8 +654,17 @@ function App() {
 
   const activeProject =
     projects.find((item) => item.directory === activeDirectory) ?? null;
-  const scanDuration = formatDuration(activeProject?.duration_seconds);
-  const scannedAt = formatDateTime(activeProject?.scanned_at);
+  const projectRunsList = activeProject?.runs ?? [];
+  const latestRun = projectRunsList[0]?.run ?? activeProject?.run ?? null;
+  const activeRunId = selectedRun ?? latestRun;
+  const activeRun =
+    projectRunsList.find((item) => item.run === activeRunId) ?? null;
+  const scanDuration = formatDuration(
+    activeRun?.duration_seconds ?? activeProject?.duration_seconds,
+  );
+  const scannedAt = formatDateTime(
+    activeRun?.scanned_at ?? activeProject?.scanned_at,
+  );
   const branchName = activeProject?.branch ?? null;
 
   const qualityGate = metricValue(metrics, 'alert_status');
@@ -826,10 +873,82 @@ function App() {
 
       {data && (
         <>
+          {projectRunsList.length > 1 && (
+            <section className="section run-tabs-section" aria-label="Проверки проекта">
+              <div className="section-head">
+                <div>
+                  <h2>Проверки проекта</h2>
+                  <p className="section-sub">
+                    Выберите проверку, чтобы открыть её отчёт и сравнение с предыдущей
+                  </p>
+                </div>
+              </div>
+              <div className="run-tabs" role="tablist">
+                {projectRunsList.map((item, index) => {
+                  const isLatest = index === 0;
+                  const active = (selectedRun ?? latestRun) === item.run;
+                  return (
+                    <button
+                      key={item.run}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className={`run-tab${active ? ' active' : ''}`}
+                      onClick={() => selectRun(isLatest ? null : item.run)}
+                    >
+                      <b>{formatDateTime(item.scanned_at) ?? item.run}</b>
+                      <span>
+                        {isLatest ? 'последняя' : 'прошлая'}
+                        {item.issues != null ? ` · проблем: ${item.issues}` : ''}
+                        {index > 0 ? ' · есть сравнение' : ' · первая'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {repoMetrics && Object.keys(repoMetrics).length > 0 && (
+            <CollapsibleSection
+              title="Метрики репозитория"
+              subtitle={`Источник — ${repoMetrics.provider === 'gitlab' ? 'GitLab' : 'GitHub'} API${repoMetrics.fetched_at ? `, получены ${formatDateTime(repoMetrics.fetched_at) ?? repoMetrics.fetched_at}` : ''}`}
+            >
+              <div className="repo-metrics">
+                {[
+                  ['Звёзды', repoMetrics.stars],
+                  ['Форки', repoMetrics.forks],
+                  ['Открытые issues', repoMetrics.open_issues],
+                  ['Коммиты за 90 дней', repoMetrics.commits_last_90_days],
+                  ['Активные авторы', repoMetrics.active_authors_last_90_days],
+                  ['Участники', repoMetrics.contributors],
+                  [
+                    'Среднее время до merge',
+                    repoMetrics.avg_merge_hours === null || repoMetrics.avg_merge_hours === undefined
+                      ? null
+                      : `${repoMetrics.avg_merge_hours} ч`,
+                  ],
+                  ['Последняя активность', formatDateTimeFull(repoMetrics.pushed_at)],
+                ]
+                  .filter(([, value]) => value !== null && value !== undefined && value !== '')
+                  .map(([label, value]) => (
+                    <div className="repo-metric" key={label}>
+                      <span>{label}</span>
+                      <b>
+                        {typeof value === 'number'
+                          ? new Intl.NumberFormat('ru-RU').format(value)
+                          : value}
+                      </b>
+                    </div>
+                  ))}
+              </div>
+            </CollapsibleSection>
+          )}
+
           {roadmapData?.prioritization?.length > 0 && (
             <CollapsibleSection
               title="Приоритизация"
-              subtitle={`GigaChat: технический риск × бизнес-критичность, итог 1–100${roadmapData.source === 'rules' ? ' · запасные правила' : ''}`}
+              subtitle={`${roadmapData.source?.includes('ml') ? 'ML-модель (логистическая регрессия)' : 'GigaChat'}: технический риск × бизнес-критичность, итог 1–100${roadmapData.ml?.disagreement_percent != null ? ` · расхождение с экспертом ${roadmapData.ml.disagreement_percent}%` : ''}${roadmapData.source === 'rules' ? ' · запасные правила' : ''}`}
             >
               <div className="priority-list">
                 {roadmapData.prioritization.map((item) => (
@@ -847,7 +966,7 @@ function App() {
                           {item.file}
                           {item.line ? <b>:{item.line}</b> : null}
                         </span>
-                        {item.severity && <span className="pill">{item.severity}</span>}
+                        {item.severity && <span className="pill">{severityLabel(item.severity)}</span>}
                         {item.source === 'semgrep' && <span className="pill">Semgrep</span>}
                       </div>
                       <p className="finding-text">{item.title}</p>
@@ -912,46 +1031,19 @@ function App() {
             </CollapsibleSection>
           )}
 
-          {repoMetrics && Object.keys(repoMetrics).length > 0 && (
-            <CollapsibleSection
-              title="Метрики репозитория"
-              subtitle={`Источник — ${repoMetrics.provider === 'gitlab' ? 'GitLab' : 'GitHub'} API${repoMetrics.fetched_at ? `, получены ${formatDateTime(repoMetrics.fetched_at) ?? repoMetrics.fetched_at}` : ''}`}
-            >
-              <div className="repo-metrics">
-                {[
-                  ['Звёзды', repoMetrics.stars],
-                  ['Форки', repoMetrics.forks],
-                  ['Открытые issues', repoMetrics.open_issues],
-                  ['Коммиты за 90 дней', repoMetrics.commits_last_90_days],
-                  ['Активные авторы', repoMetrics.active_authors_last_90_days],
-                  ['Участники', repoMetrics.contributors],
-                  [
-                    'Среднее время до merge',
-                    repoMetrics.avg_merge_hours === null || repoMetrics.avg_merge_hours === undefined
-                      ? null
-                      : `${repoMetrics.avg_merge_hours} ч`,
-                  ],
-                  ['Последняя активность', formatDateTimeFull(repoMetrics.pushed_at)],
-                ]
-                  .filter(([, value]) => value !== null && value !== undefined && value !== '')
-                  .map(([label, value]) => (
-                    <div className="repo-metric" key={label}>
-                      <span>{label}</span>
-                      <b>
-                        {typeof value === 'number'
-                          ? new Intl.NumberFormat('ru-RU').format(value)
-                          : value}
-                      </b>
-                    </div>
-                  ))}
-              </div>
+          {comparisonData && !comparisonData.available && (
+            <CollapsibleSection title="Сравнение с предыдущей проверкой">
+              <p className="empty">
+                {comparisonData.reason ||
+                  'Это первая проверка проекта — сравнивать не с чем.'}
+              </p>
             </CollapsibleSection>
           )}
 
           {comparisonData?.available && (
             <CollapsibleSection
-              title="Сравнение «до/после»"
-              subtitle={`Предыдущая проверка ${formatDateTime(comparisonData.previous?.scanned_at) ?? '—'} → текущая ${formatDateTime(comparisonData.current?.scanned_at) ?? '—'}`}
+              title="Сравнение с предыдущей проверкой"
+              subtitle={`Предыдущая проверка ${formatDateTime(comparisonData.previous?.scanned_at) ?? '—'} → выбранная проверка ${formatDateTime(comparisonData.current?.scanned_at) ?? '—'}`}
             >
               {leadComparison && (
                 <div className={`lead-compare${leadComparison.target_met ? ' lead-met' : ''}`}>
@@ -1032,9 +1124,9 @@ function App() {
               <div className="repo-metrics">
                 {[
                   ['Находок', semgrepSummary.total ?? semgrepFindings.length],
-                  ['ERROR', semgrepSummary.by_semgrep_severity?.ERROR ?? 0],
-                  ['WARNING', semgrepSummary.by_semgrep_severity?.WARNING ?? 0],
-                  ['INFO', semgrepSummary.by_semgrep_severity?.INFO ?? 0],
+                  ['Ошибки', semgrepSummary.by_semgrep_severity?.ERROR ?? 0],
+                  ['Предупреждения', semgrepSummary.by_semgrep_severity?.WARNING ?? 0],
+                  ['Информация', semgrepSummary.by_semgrep_severity?.INFO ?? 0],
                   ['Файлов проверено', semgrepSummary.files_scanned ?? 0],
                   ['Ошибок сканирования', semgrepSummary.errors ?? 0],
                 ].map(([label, value]) => (
@@ -1053,17 +1145,21 @@ function App() {
                     >
                       <div className="card-content">
                         <div className="card-head">
-                          <span className="pill">{item.semgrep_severity || item.severity}</span>
+                          <span className="pill">
+                            {semgrepSeverityLabel(item.semgrep_severity || item.severity)}
+                          </span>
                           <span className="location">
                             {item.file}
                             {item.line ? <b>:{item.line}</b> : null}
                           </span>
-                          <span className="pill">{item.type}</span>
+                          <span className="pill">{typeLabel(item.type)}</span>
                         </div>
-                        <p className="finding-text">{item.message}</p>
+                        <p className="finding-text">{localizeFindingMessage(item)}</p>
                         <p className="sonar">
                           Semgrep: правило <b>{item.rule}</b>
-                          {item.cwe?.length ? ` · ${item.cwe.join(', ')}` : ''}
+                          {item.cwe?.length
+                            ? ` · ${item.cwe.map(localizeCweText).join(', ')}`
+                            : ''}
                         </p>
                       </div>
                     </article>
@@ -1098,15 +1194,15 @@ function App() {
               <article className="card no-rank" key={issue.key}>
                 <div className="card-content">
                   <div className="card-head">
-                    <span className="pill">{issue.severity}</span>
+                    <span className="pill">{severityLabel(issue.severity)}</span>
                     <span className="location">
                       {issue.file}
                       {issue.line ? <b>:{issue.line}</b> : null}
                     </span>
-                    <span className="pill">{issue.type}</span>
+                    <span className="pill">{typeLabel(issue.type)}</span>
                   </div>
 
-                  <p className="finding-text">{issue.message}</p>
+                  <p className="finding-text">{localizeFindingMessage(issue)}</p>
 
                   <p className="sonar">
                     SonarQube: правило <b>{issue.rule}</b>

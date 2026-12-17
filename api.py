@@ -7,6 +7,8 @@ clone -> SonarQube -> GigaChat. Задачи выполняются в фоно�
 состояние хранится в памяти процесса, одновременно идёт одна проверка.
 """
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -61,8 +63,16 @@ def bootstrap_auth():
 
 bootstrap_auth()
 
+# Цель SLA: одна проверка должна занимать не больше 15 минут.
+CHECK_SLA_SECONDS = int(os.environ.get("CHECK_SLA_SECONDS") or 900)
+SCHEDULE_PATH = pipeline.DATA_DIR / "schedule.json"
+_scheduler_thread = None
+_scheduler_stop = threading.Event()
+
+
 _jobs = {}
-_lock = threading.Lock()
+_cancel_events = {}
+_lock = threading.RLock()
 _active_job_id = None
 
 # История проверок: data/projects/<проект>/ и общий индекс для дашборда
@@ -113,6 +123,19 @@ def update_job(job_id, **fields):
     with _lock:
         if job_id in _jobs:
             _jobs[job_id].update(fields)
+
+
+def ensure_not_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise pipeline.JobCancelled("Проверка отменена")
+
+
+def restore_latest_result():
+    """Возвращает корневые файлы data/ к последней сохранённой проверке."""
+    try:
+        sync_latest_result()
+    except OSError as exc:
+        pipeline.log(f"⚠️  Не удалось восстановить прошлый результат: {exc}")
 
 
 def sanitize_project_key(*parts):
@@ -361,7 +384,9 @@ def build_comparison(current_snapshot, previous_snapshot, previous_entry, curren
     }
 
 
-def save_project_result(project_key, repo, duration_seconds, issues, repo_url=None, branch=None):
+def save_project_result(
+    project_key, repo, duration_seconds, issues, repo_url=None, branch=None, sla_met=None
+):
     """Сохраняет проверку в data/projects/<проект>/runs/<время> и обновляет индексы."""
     directory = PROJECTS_DIR / safe_dir_name(project_key)
     directory.mkdir(parents=True, exist_ok=True)
@@ -399,6 +424,7 @@ def save_project_result(project_key, repo, duration_seconds, issues, repo_url=No
         "branch": branch,
         "scanned_at": scanned_at,
         "duration_seconds": duration_seconds,
+        "sla_met": sla_met,
         "issues": issues,
     }
 
@@ -580,6 +606,24 @@ def sonar_components():
     return data.get("components") or []
 
 
+def project_runs(directory):
+    """Список проверок проекта для вкладок в дашборде (сначала свежие)."""
+    runs = read_project_runs(PROJECTS_DIR / directory)
+    result = []
+    for item in runs:
+        if not isinstance(item, dict) or not item.get("run"):
+            continue
+        result.append(
+            {
+                "run": item.get("run"),
+                "scanned_at": item.get("scanned_at"),
+                "duration_seconds": item.get("duration_seconds"),
+                "issues": item.get("issues"),
+            }
+        )
+    return result
+
+
 def build_projects_list():
     """История проверок: сохранённые отчёты (data/projects) + все проекты из SonarQube."""
     saved = {
@@ -610,9 +654,11 @@ def build_projects_list():
                 "scanned_at": entry.get("scanned_at") or component.get("lastAnalysisDate"),
                 "run": entry.get("run"),
                 "duration_seconds": entry.get("duration_seconds"),
+                "sla_met": entry.get("sla_met"),
                 "issues": entry.get("issues"),
                 "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
                 "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
+                "runs": project_runs(directory),
             }
         )
 
@@ -630,9 +676,11 @@ def build_projects_list():
                 "scanned_at": entry.get("scanned_at"),
                 "run": entry.get("run"),
                 "duration_seconds": entry.get("duration_seconds"),
+                "sla_met": entry.get("sla_met"),
                 "issues": entry.get("issues"),
                 "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
                 "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
+                "runs": project_runs(directory),
             }
         )
 
@@ -640,10 +688,11 @@ def build_projects_list():
     return items
 
 
-def run_job(job_id, repo_url, branch, git_token, project_key=None):
+def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=None):
     global _active_job_id
     started = time.monotonic()
     try:
+        ensure_not_cancelled(cancel_event)
         _host, owner, repo = pipeline.parse_repo_url(repo_url)
 
         update_job(
@@ -651,9 +700,14 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             status="running",
             stage="cloning",
             message=f"Клонирую {owner}/{repo} в workspace/",
+            started_at=now(),
         )
         destination = pipeline.clone_repository(
-            repo_url, token=git_token or "", branch=branch, force=True
+            repo_url,
+            token=git_token or "",
+            branch=branch,
+            force=True,
+            cancel_event=cancel_event,
         )
 
         sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
@@ -674,11 +728,14 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             job_id,
             stage="scanning",
             message=(
-                f"Тип проекта: {pipeline.profile_summary(profile)}. "
-                "Жду SonarQube и запускаю sonar-scanner"
+                f"Тип проекта: {pipeline.sonar_profile_summary(profile)}. "
+                "SonarQube проверяет код: жду сервер и запускаю sonar-scanner"
             ),
         )
-        if not pipeline.wait_for_sonarqube(sonar_url, timeout=600):
+        ensure_not_cancelled(cancel_event)
+        if not pipeline.wait_for_sonarqube(
+            sonar_url, timeout=600, cancel_event=cancel_event
+        ):
             raise pipeline.PipelineError(
                 f"SonarQube недоступен по адресу {sonar_url}. Проверьте сервис sonarqube."
             )
@@ -687,24 +744,82 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
         # проекты SonarQube и в разные папки data/projects/<проект>-<ветка>/.
         branch_name = pipeline.git_branch_name(destination) or branch
         project_key = project_key_for(owner, repo, branch_name)
-        task_id = pipeline.run_sonar_scanner(destination, project_key, sonar_url, sonar_token)
-        pipeline.wait_for_computation(
-            project_key, sonar_url, sonar_token, timeout=600, task_id=task_id
-        )
-
-        update_job(job_id, stage="collecting", message="Собираю метрики SonarQube и запускаю Semgrep")
-        payload = pipeline.collect_sonar_data(
-            project_key,
-            sonar_url,
-            sonar_token,
-            source=destination,
-            repo_url=repo_url,
-            branch=branch,
-            token=git_token or "",
-        )
+        sonar_error = None
         try:
-            update_job(job_id, stage="semgrep", message="Semgrep проверяет безопасность кода")
-            pipeline.run_semgrep(destination, project_key=project_key)
+            ensure_not_cancelled(cancel_event)
+            task_id = pipeline.run_sonar_scanner(
+                destination, project_key, sonar_url, sonar_token, cancel_event=cancel_event
+            )
+            pipeline.wait_for_computation(
+                project_key,
+                sonar_url,
+                sonar_token,
+                timeout=600,
+                task_id=task_id,
+                cancel_event=cancel_event,
+            )
+        except pipeline.PipelineError as exc:
+            # Некоторые стеки (например, Swift/Objective-C, Dart, C/C++) открытая
+            # SonarQube не разбирает. Не останавливаем проверку: Semgrep проверит
+            # проект сам, а в отчёте останется причина пропуска SonarQube.
+            sonar_error = str(exc)
+            pipeline.log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
+            update_job(
+                job_id,
+                stage="collecting",
+                message="SonarQube пропустил этот стек — перехожу к Semgrep",
+            )
+        else:
+            update_job(job_id, stage="collecting", message="Собираю метрики SonarQube")
+
+        ensure_not_cancelled(cancel_event)
+        if sonar_error:
+            payload = pipeline.write_empty_sonar_data(
+                project_key,
+                sonar_url,
+                sonar_error,
+                source=destination,
+                repo_url=repo_url,
+                branch=branch,
+                token=git_token or "",
+            )
+        else:
+            try:
+                payload = pipeline.collect_sonar_data(
+                    project_key,
+                    sonar_url,
+                    sonar_token,
+                    source=destination,
+                    repo_url=repo_url,
+                    branch=branch,
+                    token=git_token or "",
+                )
+            except pipeline.PipelineError as exc:
+                sonar_error = str(exc)
+                pipeline.log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
+                payload = pipeline.write_empty_sonar_data(
+                    project_key,
+                    sonar_url,
+                    sonar_error,
+                    source=destination,
+                    repo_url=repo_url,
+                    branch=branch,
+                    token=git_token or "",
+                )
+        try:
+            ensure_not_cancelled(cancel_event)
+            update_job(
+                job_id,
+                stage="semgrep",
+                message=(
+                    f"Тип проекта: {pipeline.semgrep_profile_summary(profile)}. "
+                    "Semgrep проверяет безопасность кода"
+                ),
+            )
+            pipeline.run_semgrep(
+                destination, project_key=project_key, cancel_event=cancel_event
+            )
+            ensure_not_cancelled(cancel_event)
             merged = pipeline.merge_semgrep_into_sonar_data(project_key)
             if merged is not None:
                 payload = merged
@@ -716,24 +831,50 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             [item for item in issues if isinstance(item, dict) and item.get("source") == "semgrep"]
         )
 
+        ensure_not_cancelled(cancel_event)
         if issues:
-            update_job(job_id, stage="analyzing", message="GigaChat объясняет и ранжирует проблемы")
             model = pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL)
-            pipeline.explain_and_rank_with_gigachat(
-                pipeline.SONAR_DATA_PATH, pipeline.GIGACHAT_REPORT_PATH, credentials, model
-            )
             update_job(
                 job_id,
                 stage="planning",
-                message="GigaChat оценивает риски и строит roadmap",
+                message="ML-модель оценивает риски и приоритеты проблем",
             )
             pipeline.prioritize_and_build_roadmap(
-                pipeline.SONAR_DATA_PATH, pipeline.ROADMAP_PATH, credentials, model
+                pipeline.SONAR_DATA_PATH,
+                pipeline.ROADMAP_PATH,
+                "",
+                model,
+                cancel_event=cancel_event,
+            )
+            ensure_not_cancelled(cancel_event)
+            update_job(
+                job_id,
+                stage="analyzing",
+                message="GigaChat объясняет каждый пункт и предлагает рефакторинг",
+            )
+            pipeline.prioritize_and_build_roadmap(
+                pipeline.SONAR_DATA_PATH,
+                pipeline.ROADMAP_PATH,
+                credentials,
+                model,
+                cancel_event=cancel_event,
+            )
+            ensure_not_cancelled(cancel_event)
+            pipeline.explain_and_rank_with_gigachat(
+                pipeline.SONAR_DATA_PATH,
+                pipeline.GIGACHAT_REPORT_PATH,
+                credentials,
+                model,
+                cancel_event=cancel_event,
             )
         else:
-            pipeline.GIGACHAT_REPORT_PATH.write_text(
-                "SonarQube и Semgrep не нашли проблем в проекте.\n", encoding="utf-8"
-            )
+            no_issue_text = "SonarQube и Semgrep не нашли проблем в проекте.\n"
+            if sonar_error:
+                no_issue_text = (
+                    f"SonarQube не выполнил анализ: {sonar_error}\n"
+                    "Semgrep не нашёл проблем в проекте.\n"
+                )
+            pipeline.GIGACHAT_REPORT_PATH.write_text(no_issue_text, encoding="utf-8")
             pipeline.persist_roadmap(
                 [],
                 {"summary": "Проблем не найдено.", "phases": []},
@@ -741,7 +882,13 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
                 "empty",
             )
 
+        ensure_not_cancelled(cancel_event)
         duration_seconds = int(round(time.monotonic() - started))
+        sla_met = duration_seconds <= CHECK_SLA_SECONDS
+        if not sla_met:
+            pipeline.log(
+                f"⚠️  Проверка превысила SLA {CHECK_SLA_SECONDS} с: {duration_seconds} с"
+            )
         entry = save_project_result(
             project_key=project_key,
             repo=f"{owner}/{repo}",
@@ -749,6 +896,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
             issues=len(issues),
             repo_url=repo_url,
             branch=branch_name,
+            sla_met=sla_met,
         )
 
         update_job(
@@ -764,14 +912,34 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
                 "issues": len(issues),
                 "semgrep_issues": semgrep_issues,
                 "duration_seconds": duration_seconds,
+                "sla_met": sla_met,
+                "sla_limit_seconds": CHECK_SLA_SECONDS,
                 "scanned_at": entry["scanned_at"],
                 "branch": branch_name,
                 "profile": pipeline.profile_summary(profile),
             },
         )
+    except pipeline.JobCancelled:
+        # Результат этой проверки не сохраняется: в папке проекта и в data/
+        # остаётся предыдущая проверка.
+        restore_latest_result()
+        update_job(
+            job_id,
+            status="cancelled",
+            stage="cancelled",
+            message=(
+                "Проверка отменена. Предыдущий результат сохранён."
+                if project_key
+                else "Проверка отменена."
+            ),
+            error=None,
+            finished_at=now(),
+        )
     except pipeline.PipelineError as exc:
+        restore_latest_result()
         update_job(job_id, status="error", message=str(exc), error=str(exc), finished_at=now())
     except Exception as exc:  # noqa: BLE001 — показываем пользователю любую ошибку запуска
+        restore_latest_result()
         update_job(
             job_id,
             status="error",
@@ -781,6 +949,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None):
         )
     finally:
         with _lock:
+            _cancel_events.pop(job_id, None)
             _active_job_id = None
 
 
@@ -938,30 +1107,31 @@ def prepare_project_data(project_key: str, _user=Depends(current_user)):
     }
 
 
-@app.post("/api/check")
-def start_check(request: CheckRequest, _user=Depends(current_user)):
-    global _active_job_id
-    repo_url = request.repo_url.strip()
-
-    try:
-        pipeline.parse_repo_url(repo_url)
-    except pipeline.PipelineError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    project_key = (request.project_key or "").strip() or None
-    if project_key and not is_known_project_key(project_key):
-        raise HTTPException(
-            status_code=400, detail="Неизвестный проект истории: неверный project_key"
+def job_is_active():
+    with _lock:
+        return bool(
+            _active_job_id
+            and _jobs.get(_active_job_id, {}).get("status")
+            in ("queued", "running", "cancelling")
         )
 
+
+def enqueue_check(repo_url, branch=None, git_token="", project_key=None):
+    """Запускает проверку в фоне. Возвращает задачу или None, если API занят."""
+    global _active_job_id
+    repo_url = (repo_url or "").strip()
+    pipeline.parse_repo_url(repo_url)
+    branch = (branch or "").strip() or None
+    git_token = (git_token or "").strip() or ""
+    project_key = (project_key or "").strip() or None
+
     with _lock:
-        if _active_job_id and _jobs.get(_active_job_id, {}).get("status") in ("queued", "running"):
-            raise HTTPException(
-                status_code=409,
-                detail="Проверка уже выполняется. Дождитесь её завершения.",
-            )
+        if job_is_active():
+            return None
 
         job_id = uuid.uuid4().hex[:12]
+        cancel_event = threading.Event()
+        _cancel_events[job_id] = cancel_event
         _jobs[job_id] = {
             "job_id": job_id,
             "repo_url": repo_url,
@@ -971,16 +1141,14 @@ def start_check(request: CheckRequest, _user=Depends(current_user)):
             "error": None,
             "result": None,
             "created_at": now(),
+            "started_at": None,
             "finished_at": None,
         }
         _active_job_id = job_id
 
-        branch = (request.branch or "").strip() or None
-        git_token = (request.git_token or "").strip() or ""
-
     thread = threading.Thread(
         target=run_job,
-        args=(job_id, repo_url, branch, git_token, project_key),
+        args=(job_id, repo_url, branch, git_token, project_key, cancel_event),
         daemon=True,
     )
     thread.start()
@@ -989,10 +1157,228 @@ def start_check(request: CheckRequest, _user=Depends(current_user)):
         return dict(_jobs[job_id])
 
 
+@app.post("/api/check")
+def start_check(request: CheckRequest, _user=Depends(current_user)):
+    project_key = (request.project_key or "").strip() or None
+    if project_key and not is_known_project_key(project_key):
+        raise HTTPException(
+            status_code=400, detail="Неизвестный проект истории: неверный project_key"
+        )
+
+    try:
+        job = enqueue_check(
+            request.repo_url,
+            branch=request.branch,
+            git_token=request.git_token or "",
+            project_key=project_key,
+        )
+    except pipeline.PipelineError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if job is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Проверка уже выполняется. Дождитесь её завершения.",
+        )
+    return job
+
+
+# ---------------------------------------------------------------------------
+# Вебхуки GitHub/GitLab и проверка по расписанию (п.1 требований: SLA ≤15 мин)
+# ---------------------------------------------------------------------------
+
+def read_schedule():
+    try:
+        data = json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"enabled": False, "interval_minutes": 60, "repos": []}
+
+
+def write_schedule(data):
+    SCHEDULE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SCHEDULE_PATH.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def verify_webhook(provider, request, body):
+    secret = (os.environ.get("WEBHOOK_SECRET") or pipeline.read_setting("WEBHOOK_SECRET")).strip()
+    if not secret:
+        return True
+    if provider == "github":
+        signature = request.headers.get("x-hub-signature-256", "")
+        expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(signature, expected)
+    if provider == "gitlab":
+        return hmac.compare_digest(request.headers.get("x-gitlab-token", ""), secret)
+    return False
+
+
+@app.post("/api/webhooks/{provider}", status_code=202)
+async def webhook(provider: str, request: Request):
+    """Принимает push-событие GitHub/GitLab и запускает проверку репозитория."""
+    provider = provider.lower()
+    if provider not in ("github", "gitlab"):
+        raise HTTPException(status_code=404, detail="Поддерживаются только github и gitlab")
+
+    body = await request.body()
+    if not verify_webhook(provider, request, body):
+        raise HTTPException(status_code=401, detail="Неверная подпись вебхука")
+    try:
+        payload = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Ожидается JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Ожидается JSON-объект")
+
+    if provider == "github":
+        if request.headers.get("x-github-event") != "push":
+            return {"status": "ignored", "reason": "Событие не push"}
+        repo = payload.get("repository") or {}
+        repo_url = repo.get("html_url") or repo.get("clone_url") or ""
+    else:
+        if payload.get("object_kind") != "push":
+            return {"status": "ignored", "reason": "Событие не push"}
+        repo = payload.get("repository") or {}
+        repo_url = (
+            repo.get("homepage")
+            or repo.get("git_http_url")
+            or (payload.get("project") or {}).get("web_url")
+            or ""
+        )
+    ref = payload.get("ref") or ""
+    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else None
+
+    try:
+        job = enqueue_check(repo_url, branch=branch)
+    except pipeline.PipelineError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if job is None:
+        return {"status": "busy", "reason": "Проверка уже выполняется"}
+
+    pipeline.log(f"🔔 Вебхук {provider}: {job['repo_url']} ({branch or 'ветка по умолчанию'})")
+    return {
+        "status": "queued",
+        "job_id": job["job_id"],
+        "repo_url": job["repo_url"],
+        "branch": branch,
+    }
+
+
+class ScheduleRepo(BaseModel):
+    repo_url: str = Field(min_length=8, max_length=500)
+    branch: str | None = Field(default=None, max_length=200)
+    git_token: str | None = Field(default=None, max_length=500)
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+
+
+class SchedulePayload(BaseModel):
+    enabled: bool = True
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+    repos: list[ScheduleRepo] = Field(default_factory=list, max_length=100)
+
+
+@app.get("/api/schedule")
+def get_schedule(_user=Depends(current_user)):
+    return read_schedule()
+
+
+@app.put("/api/schedule")
+def put_schedule(payload: SchedulePayload, _user=Depends(current_user)):
+    for item in payload.repos:
+        try:
+            pipeline.parse_repo_url(item.repo_url)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    data = payload.model_dump()
+    previous = {
+        item.get("repo_url"): item.get("last_run")
+        for item in read_schedule().get("repos", [])
+        if isinstance(item, dict)
+    }
+    for item in data["repos"]:
+        item["last_run"] = previous.get(item["repo_url"])
+    write_schedule(data)
+    return data
+
+
+def scheduler_loop():
+    while not _scheduler_stop.is_set():
+        try:
+            schedule = read_schedule()
+            if schedule.get("enabled"):
+                changed = False
+                default_interval = int(schedule.get("interval_minutes") or 60) * 60
+                for item in schedule.get("repos") or []:
+                    if not isinstance(item, dict) or not item.get("repo_url"):
+                        continue
+                    interval = int(item.get("interval_minutes") or 0) * 60 or default_interval
+                    last_run = pipeline.iso_to_timestamp(item.get("last_run"))
+                    if last_run is not None and time.time() - last_run < interval:
+                        continue
+                    if job_is_active():
+                        break
+                    try:
+                        job = enqueue_check(
+                            item["repo_url"],
+                            branch=item.get("branch"),
+                            git_token=item.get("git_token") or "",
+                        )
+                    except pipeline.PipelineError as exc:
+                        pipeline.log(f"⚠️  Расписание: {exc}")
+                        item["last_run"] = now()
+                        changed = True
+                        continue
+                    if job is None:
+                        break
+                    item["last_run"] = now()
+                    changed = True
+                    pipeline.log(
+                        f"🕒 Плановая проверка: {item['repo_url']} (задача {job['job_id']})"
+                    )
+                if changed:
+                    write_schedule(schedule)
+        except Exception as exc:  # noqa: BLE001 — планировщик не должен падать
+            pipeline.log(f"⚠️  Ошибка планировщика: {exc}")
+        _scheduler_stop.wait(30)
+
+
+@app.on_event("startup")
+def start_scheduler():
+    global _scheduler_thread
+    if _scheduler_thread is not None and _scheduler_thread.is_alive():
+        return
+    _scheduler_stop.clear()
+    _scheduler_thread = threading.Thread(target=scheduler_loop, daemon=True)
+    _scheduler_thread.start()
+
+
 @app.get("/api/check/{job_id}")
 def check_status(job_id: str, _user=Depends(current_user)):
     with _lock:
         job = _jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Задача не найдена")
+        return dict(job)
+
+
+@app.post("/api/check/{job_id}/cancel")
+def cancel_check(job_id: str, _user=Depends(current_user)):
+    """Просит остановить проверку: результат не сохраняется, прошлый остаётся."""
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        if job.get("status") not in ("queued", "running", "cancelling"):
+            return dict(job)
+        cancel_event = _cancel_events.get(job_id)
+        if cancel_event is None:
+            raise HTTPException(status_code=409, detail="Проверка уже не выполняется")
+        cancel_event.set()
+        job["status"] = "cancelling"
+        job["message"] = "Останавливаю проверку…"
         return dict(job)

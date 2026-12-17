@@ -1,0 +1,379 @@
+rules:
+  # -------------------------------------------------------------------------
+  # Мобильные приложения: Android
+  # -------------------------------------------------------------------------
+  - id: techdebt.android-cleartext-traffic
+    languages: [generic]
+    severity: ERROR
+    message: "Android разрешает HTTP-трафик без шифрования (usesCleartextTraffic=true). Данные можно перехватить. Используйте HTTPS и network security config."
+    metadata:
+      category: security
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      technology: [android]
+    paths:
+      include:
+        - "**/AndroidManifest.xml"
+    pattern-regex: 'android:usesCleartextTraffic\s*=\s*"true"'
+
+  - id: techdebt.android-debuggable
+    languages: [generic]
+    severity: ERROR
+    message: "В Android-манифесте включён android:debuggable=true. Отладочная сборка не должна попадать пользователям."
+    metadata:
+      category: security
+      cwe: ["CWE-489: Active Debug Code"]
+      technology: [android]
+    paths:
+      include:
+        - "**/AndroidManifest.xml"
+    pattern-regex: 'android:debuggable\s*=\s*"true"'
+
+  - id: techdebt.android-allow-backup
+    languages: [generic]
+    severity: WARNING
+    message: "Android разрешает резервное копирование данных приложения (android:allowBackup=true). Проверьте, что в резервную копию не попадают токены и персональные данные."
+    metadata:
+      category: security
+      cwe: ["CWE-200: Exposure of Sensitive Information to an Unauthorized Actor"]
+      technology: [android]
+    paths:
+      include:
+        - "**/AndroidManifest.xml"
+    pattern-regex: 'android:allowBackup\s*=\s*"true"'
+
+  - id: techdebt.android-add-javascript-interface
+    languages: [generic]
+    severity: WARNING
+    message: "WebView открывает JavaScript-доступ к объекту приложения (addJavascriptInterface). Через него страница может вызвать методы приложения."
+    metadata:
+      category: security
+      cwe: ["CWE-749: Exposed Dangerous Method or Function"]
+      technology: [android]
+    paths:
+      include:
+        - "**/*.java"
+        - "**/*.kt"
+    pattern-regex: '\.addJavascriptInterface\s*\('
+
+  - id: techdebt.android-trust-all-certificates
+    languages: [generic]
+    severity: ERROR
+    message: "Android-приложение принимает любой сертификат TLS (пустой checkServerTrusted). Это отключает защиту от подмены сервера."
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      technology: [android]
+    paths:
+      include:
+        - "**/*.java"
+        - "**/*.kt"
+    pattern-regex: '(?s)checkServerTrusted\s*\([^)]*\)\s*(?:throws[^{]{0,120})?\{\s*\}'
+
+  # -------------------------------------------------------------------------
+  # Мобильные и десктопные приложения Apple: Swift, Objective-C, Info.plist
+  # -------------------------------------------------------------------------
+  - id: techdebt.ios-arbitrary-loads
+    languages: [generic]
+    severity: ERROR
+    message: "Info.plist разрешает произвольные HTTP-загрузки (NSAllowsArbitraryLoads=true). Это отключает App Transport Security."
+    metadata:
+      category: security
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      technology: [ios, macos]
+    paths:
+      include:
+        - "**/Info.plist"
+    pattern-regex: '(?s)<key>\s*NSAllowsArbitraryLoads\s*</key>\s*<true\s*/>'
+
+  - id: techdebt.apple-insecure-keychain
+    languages: [generic]
+    severity: ERROR
+    message: "Секрет сохраняется в Keychain с доступом Always. Такой элемент доступен даже при заблокированном устройстве. Используйте AfterFirstUnlock или WhenUnlocked."
+    metadata:
+      category: security
+      cwe: ["CWE-522: Insufficiently Protected Credentials"]
+      technology: [ios, macos]
+    paths:
+      include:
+        - "**/*.swift"
+        - "**/*.m"
+        - "**/*.mm"
+    pattern-regex: '\bkSecAttrAccessibleAlways(?:ThisDeviceOnly)?\b'
+
+  - id: techdebt.apple-weak-hash
+    languages: [generic]
+    severity: WARNING
+    message: "Используется слабый хеш MD5 или SHA-1. Для паролей и подписей нужны SHA-256+ или bcrypt/Argon2."
+    metadata:
+      category: security
+      cwe: ["CWE-327: Use of a Broken or Risky Cryptographic Algorithm"]
+      technology: [ios, macos]
+    paths:
+      include:
+        - "**/*.swift"
+        - "**/*.m"
+        - "**/*.mm"
+    pattern-regex: '(?i)\b(?:CC_MD5|CC_SHA1|Insecure\.MD5|Insecure\.SHA1|MD5\.hash|SHA1\.hash)\b'
+
+  - id: techdebt.apple-uiwebview
+    languages: [generic]
+    severity: WARNING
+    message: "Используется устаревший UIWebView. Он не получает исправления безопасности. Перейдите на WKWebView."
+    metadata:
+      category: security
+      cwe: ["CWE-477: Use of Obsolete Function"]
+      technology: [ios, macos]
+    paths:
+      include:
+        - "**/*.swift"
+        - "**/*.m"
+        - "**/*.mm"
+    pattern-regex: '\bUIWebView(?:Delegate)?\b'
+
+  # -------------------------------------------------------------------------
+  # Кроссплатформенные мобильные приложения: Flutter / Dart
+  # -------------------------------------------------------------------------
+  - id: techdebt.flutter-accept-any-certificate
+    languages: [generic]
+    severity: ERROR
+    message: "Flutter принимает любой сертификат TLS (badCertificateCallback => true). Соединение можно подменить."
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      technology: [flutter, dart]
+    paths:
+      include:
+        - "**/*.dart"
+    pattern-regex: '(?s)badCertificateCallback\s*=\s*\([^)]*\)\s*=>\s*true'
+
+  - id: techdebt.flutter-unrestricted-webview
+    languages: [generic]
+    severity: WARNING
+    message: "WebView во Flutter включает JavaScript без ограничений (JavaScriptMode.unrestricted). Проверьте источники контента."
+    metadata:
+      category: security
+      cwe: ["CWE-749: Exposed Dangerous Method or Function"]
+      technology: [flutter, dart]
+    paths:
+      include:
+        - "**/*.dart"
+    pattern-regex: '\bJavaScriptMode\.unrestricted\b'
+
+  - id: techdebt.dart-hardcoded-secret
+    languages: [generic]
+    severity: WARNING
+    message: "В Dart-коде найден секрет или пароль. Ключи в клиентском приложении можно извлечь из сборки. Храните их на сервере."
+    metadata:
+      category: security
+      cwe: ["CWE-798: Use of Hard-coded Credentials"]
+      technology: [flutter, dart]
+    paths:
+      include:
+        - "**/*.dart"
+    patterns:
+      - pattern-regex: '(?i)\b(?:api[_-]?key|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|password)\b\s*[:=]\s*[\x22\x27][A-Za-z0-9_\-./+=]{12,}[\x22\x27]'
+      - pattern-not-regex: '(?i)(?:example|sample|placeholder|changeme|your[_-]|test|dummy|xxx)'
+
+  # -------------------------------------------------------------------------
+  # Десктопные приложения: Electron
+  # -------------------------------------------------------------------------
+  - id: techdebt.electron-node-integration
+    languages: [generic]
+    severity: ERROR
+    message: "Electron включает nodeIntegration. Код страницы получает доступ к Node.js и может выполнить команды ОС."
+    metadata:
+      category: security
+      cwe: ["CWE-749: Exposed Dangerous Method or Function"]
+      technology: [electron, javascript, desktop]
+    paths:
+      include:
+        - "**/*.js"
+        - "**/*.ts"
+        - "**/*.mjs"
+        - "**/*.cjs"
+    pattern-regex: '\bnodeIntegration\s*:\s*true\b'
+
+  - id: techdebt.electron-context-isolation-off
+    languages: [generic]
+    severity: ERROR
+    message: "Electron отключает contextIsolation. Интерфейс страницы и Node.js работают в одном контексте. Включите contextIsolation: true."
+    metadata:
+      category: security
+      cwe: ["CWE-749: Exposed Dangerous Method or Function"]
+      technology: [electron, javascript, desktop]
+    paths:
+      include:
+        - "**/*.js"
+        - "**/*.ts"
+        - "**/*.mjs"
+        - "**/*.cjs"
+    pattern-regex: '\bcontextIsolation\s*:\s*false\b'
+
+  - id: techdebt.electron-web-security-off
+    languages: [generic]
+    severity: ERROR
+    message: "Electron отключает webSecurity. Это снимает ограничения same-origin для страниц приложения."
+    metadata:
+      category: security
+      cwe: ["CWE-346: Origin Validation Error"]
+      technology: [electron, javascript, desktop]
+    paths:
+      include:
+        - "**/*.js"
+        - "**/*.ts"
+        - "**/*.mjs"
+        - "**/*.cjs"
+    pattern-regex: '\bwebSecurity\s*:\s*false\b'
+
+  - id: techdebt.electron-insecure-content
+    languages: [generic]
+    severity: ERROR
+    message: "Electron разрешает загрузку HTTP-контента на HTTPS-странице (allowRunningInsecureContent=true)."
+    metadata:
+      category: security
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      technology: [electron, javascript, desktop]
+    paths:
+      include:
+        - "**/*.js"
+        - "**/*.ts"
+        - "**/*.mjs"
+        - "**/*.cjs"
+    pattern-regex: '\ballowRunningInsecureContent\s*:\s*true\b'
+
+  # -------------------------------------------------------------------------
+  # Десктопные и серверные приложения .NET: C#, VB.NET
+  # -------------------------------------------------------------------------
+  - id: techdebt.dotnet-certificate-validation-bypass
+    languages: [generic]
+    severity: ERROR
+    message: ".NET-приложение принимает любой сертификат TLS. Проверка сертификата отключена. Верните проверку цепочки и имени хоста."
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      technology: [dotnet, csharp, desktop]
+    paths:
+      include:
+        - "**/*.cs"
+    pattern-regex: '(?s)ServerCertificateValidationCallback\s*\+=\s*\([^;]{0,300}?=>\s*true'
+
+  - id: techdebt.dotnet-binaryformatter
+    languages: [generic]
+    severity: WARNING
+    message: "Используется BinaryFormatter. Он небезопасно разбирает данные и может привести к выполнению кода. Перейдите на System.Text.Json."
+    metadata:
+      category: security
+      cwe: ["CWE-502: Deserialization of Untrusted Data"]
+      technology: [dotnet, csharp, desktop]
+    paths:
+      include:
+        - "**/*.cs"
+    pattern-regex: '\bBinaryFormatter\b'
+
+  - id: techdebt.dotnet-hardcoded-password
+    languages: [generic]
+    severity: WARNING
+    message: "В строке подключения или конфигурации .NET указан пароль. Храните секрет в переменных окружения или хранилище секретов."
+    metadata:
+      category: security
+      cwe: ["CWE-798: Use of Hard-coded Credentials"]
+      technology: [dotnet, csharp, desktop]
+    paths:
+      include:
+        - "**/*.cs"
+        - "**/*.config"
+        - "**/*.json"
+    patterns:
+      - pattern-regex: '(?i)\b(?:Password|Pwd)\s*=\s*[^;\x22\x27\s]{6,}'
+      - pattern-not-regex: '(?i)(?:your|example|sample|placeholder|changeme|dummy|test|xxx)'
+
+  # -------------------------------------------------------------------------
+  # Десктопные и системные приложения: C / C++
+  # -------------------------------------------------------------------------
+  - id: techdebt.native-unsafe-string-functions
+    languages: [generic]
+    severity: WARNING
+    message: "Используется небезопасная строковая функция C/C++ без контроля длины. Возможен выход за границы буфера. Используйте snprintf, strlcpy или std::string."
+    metadata:
+      category: security
+      cwe: ["CWE-120: Buffer Copy without Checking Size of Input"]
+      technology: [c, cpp, desktop]
+    paths:
+      include:
+        - "**/*.c"
+        - "**/*.cc"
+        - "**/*.cpp"
+        - "**/*.h"
+        - "**/*.hpp"
+    pattern-regex: '\b(?:strcpy|strcat|sprintf|vsprintf)\s*\('
+
+  - id: techdebt.native-system-call
+    languages: [generic]
+    severity: WARNING
+    message: "Вызов system() запускает команду через оболочку. При участии внешних данных это риск внедрения команд."
+    metadata:
+      category: security
+      cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]
+      technology: [c, cpp, desktop]
+    paths:
+      include:
+        - "**/*.c"
+        - "**/*.cc"
+        - "**/*.cpp"
+        - "**/*.h"
+        - "**/*.hpp"
+    pattern-regex: '\bsystem\s*\('
+
+  # -------------------------------------------------------------------------
+  # Сайты и веб-интерфейсы
+  # -------------------------------------------------------------------------
+  - id: techdebt.web-mixed-content-http
+    languages: [generic]
+    severity: WARNING
+    message: "Страница загружает ресурс или отправляет форму по HTTP. На HTTPS-сайте такой запрос блокируется браузером или передаёт данные открыто."
+    metadata:
+      category: security
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      technology: [web, html, javascript]
+    paths:
+      include:
+        - "**/*.html"
+        - "**/*.htm"
+        - "**/*.jsx"
+        - "**/*.tsx"
+        - "**/*.vue"
+        - "**/*.svelte"
+    pattern-regex: '(?i)(?:src|href|action)\s*=\s*[\x22\x27]http://(?!localhost\b|127\.0\.0\.1\b|10\.0\.2\.2\b)'
+
+  - id: techdebt.web-dangerously-set-innerhtml
+    languages: [generic]
+    severity: WARNING
+    message: "React вставляет HTML через dangerouslySetInnerHTML. Непроверенные данные при этом дают XSS. Очищайте HTML или выводите текст."
+    metadata:
+      category: security
+      cwe: ["CWE-79: Improper Neutralization of Input During Web Page Generation"]
+      owasp: ["A03:2021 - Injection"]
+      technology: [react, javascript, web]
+    paths:
+      include:
+        - "**/*.js"
+        - "**/*.jsx"
+        - "**/*.ts"
+        - "**/*.tsx"
+    pattern-regex: '\bdangerouslySetInnerHTML\s*='
+
+  - id: techdebt.web-angular-bypass-security
+    languages: [generic]
+    severity: WARNING
+    message: "Angular отключает встроенную защиту от XSS через bypassSecurityTrust. Используйте только для заранее проверенного контента."
+    metadata:
+      category: security
+      cwe: ["CWE-79: Improper Neutralization of Input During Web Page Generation"]
+      owasp: ["A03:2021 - Injection"]
+      technology: [angular, typescript, web]
+    paths:
+      include:
+        - "**/*.ts"
+    pattern-regex: '\bbypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)\s*\('
