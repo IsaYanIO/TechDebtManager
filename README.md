@@ -30,16 +30,20 @@ TechDev/
 ├── main.py                       # все этапы пайплайна в одном файле
 ├── api.py                        # FastAPI для запуска проверки из дашборда
 ├── auth.py                       # вход в дашборд: пользователи, роли и сессии в PostgreSQL
+├── priority_ml.py                # ML-модель приоритизации (логистическая регрессия)
 ├── dashboard/
 │   ├── Dockerfile                # сборка React и раздача через nginx
 │   ├── nginx.conf
-│   └── src/                      # React-приложение и окно проверки
+│   └── src/                      # React-приложение, окно проверки и админ-панель
 ├── requirements.txt
 ├── TOKENS.md                     # где получить SONAR_TOKEN, GigaChat, CloudPub, GIT_TOKEN
 ├── docs/                         # материалы для вывода продукта на рынок
 │   ├── GTM.md                    # GTM-материалы: аудитория, тарифы, каналы, лендинг
 │   ├── UNIT_ECONOMICS.md         # юнит-экономика: расходы, LTV, CAC, сценарии
-│   └── ACCEPTANCE_ACT.md         # акт апробации для подписания партнёром
+│   ├── ACCEPTANCE_ACT.md         # акт апробации для подписания партнёром
+│   └── ML_MODEL.md               # ML-модель приоритизации: признаки, метрики, ограничения
+├── db/migrations/                # SQL-миграции PostgreSQL: таблицы, роли, тарифы
+├── scripts/                      # ML-метки, локальная пересборка, создание БД PostgreSQL
 ├── .env.example
 ├── data/                         # результаты, монтируется в контейнеры
 │   └── projects/                 # старые папки отчётов; файлы отчётов — в PostgreSQL
@@ -52,6 +56,7 @@ TechDev/
 - [docs/GTM.md](docs/GTM.md) — GTM-материалы: аудитория, ценностное предложение, тарифы, каналы продвижения, план вывода на рынок, текст лендинга и презентации.
 - [docs/UNIT_ECONOMICS.md](docs/UNIT_ECONOMICS.md) — юнит-экономика: расходы на клиента по тарифам, LTV, CAC, срок окупаемости и сценарии по числу клиентов.
 - [docs/ACCEPTANCE_ACT.md](docs/ACCEPTANCE_ACT.md) — акт апробации: результаты пилота по критериям и поля для подписи команды-партнёра.
+- [docs/ML_MODEL.md](docs/ML_MODEL.md) — ML-модель приоритизации: признаки, обучение, метрики и ограничения.
 
 ## Запуск в Docker
 
@@ -71,7 +76,17 @@ cp .env.example .env      # Windows: copy .env.example .env
 - `GIGACHAT_CREDENTIALS` — Authorization key из GigaChat Studio (Base64 от
   `client_id:client_secret`); модель задаётся в `GIGACHAT_MODEL`;
 - `GIT_TOKEN` — только для приватных репозиториев; токен также можно ввести
-  в окне проверки.
+  в окне проверки;
+- `AUTH_DB_HOST`, `AUTH_DB_PORT`, `AUTH_DB_NAME`, `AUTH_DB_USER`,
+  `AUTH_DB_PASSWORD` — подключение к PostgreSQL (локальный сервер на этом ПК;
+  из контейнера он доступен как `host.docker.internal`). Роль `techdebt` и базу
+  `techdebt` в локальном PostgreSQL 18 создаёт `scripts/create-techdebt-db.ps1`
+  (PowerShell от администратора; пароль берётся из `AUTH_DB_PASSWORD`);
+- `LOGIN_MAX_FAILURES`, `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_WINDOW_SECONDS` —
+  лимит неудачных попыток входа; `AUTH_COOKIE_SECURE` — принудительный флаг
+  Secure у cookie сессии; `API_DOCS=1` — включить `/docs` и `/openapi.json`
+  у API (по умолчанию выключены); `ALLOW_PRIVATE_REPOS=1` — разрешить проверку
+  репозиториев на внутренних адресах.
 
 `SONAR_TOKEN` добавьте после первого запуска SonarQube — шаг 3.
 
@@ -169,6 +184,26 @@ psql -h 127.0.0.1 -U techdebt -d techdebt -c "DELETE FROM users"
 docker compose start api
 ```
 
+Попытки входа ограничены: после 10 неудач для логина или 30 для IP за 5 минут
+вход блокируется на время окна. После успешного входа прежняя сессия аккаунта
+удаляется, создаётся новая.
+
+### Админ-панель: пользователи, тарифы и доступ
+
+Администратор (`role = admin`) открывает в меню пользователя пункт «Пользователи»:
+
+- создаёт и удаляет пользователей, меняет роль (`admin` / `user`), сбрасывает пароль
+  и назначает тариф (`GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/<id>`);
+- выдаёт и отзывает доступ пользователей к репозиториям
+  (`GET /api/admin/repos`, `POST/DELETE /api/admin/repos/<project_key>/access`);
+- история смены тарифов и журнал действий администраторов доступны через API
+  (`GET /api/admin/users/<id>/plan-history`, `GET /api/admin/audit`).
+
+Тарифы заданы в `db/migrations/002_seed_roles_plans.sql`: Free — 1 репозиторий, 0 ₽;
+Starter — 5 репозиториев, 9 900 ₽; Growth — 20 репозиториев, 29 900 ₽. У администратора
+тарифа нет, лимит на него не действует. Обычный пользователь видит только свои проекты
+и проекты, к которым ему выдан доступ.
+
 ### 5. Проверка из интерфейса
 
 1. Откройте http://localhost:8081 и войдите под созданным пользователем.
@@ -218,6 +253,7 @@ docker compose start api
   факторов — в `priority_ml.py` (`FEATURE_LABELS`). Модель обучена на 106 размеченных проблемах
   из `IsaYanIO/FakeStoreReal`, `IsaYanIO/HolidayKeeper2` и `IsaYanIO/TechDebtManager`;
   расхождение с разметкой на проверочной выборке (14,8 %) пишется в `metrics.disagreement_percent` модели.
+  Подробное описание признаков, обучения и ограничений — в [docs/ML_MODEL.md](docs/ML_MODEL.md).
 По завершении появятся итоги: сколько проблем найдено, сколько критичных, баги,
 код-смеллы, покрытие, **сколько времени заняла вся проверка** и топ-3 проблемы
 с рекомендациями. Кнопка **«Открыть дашборд»** закрывает окно; данные на странице
