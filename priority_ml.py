@@ -5,8 +5,8 @@
 Модель — мультиномиальная логистическая регрессия по четырём уровням
 приоритета (critical/high/medium/low). Для каждой проблемы она даёт
 технический риск (1–10), бизнес-критичность (1–10) и итог «риск ×
-критичность» (1–100). Обучение — на размеченных проверках из data/projects
-(в том числе открытые репозитории IsaYanIO). Прогноз работает без
+критичность» (1–100). Обучение — на размеченных проверках из БД (таблица project_files) и файлах
+свежей разметки GigaChat из data/ml/labeled. Прогноз работает без
 scikit-learn: коэффициенты хранятся в JSON.
 """
 
@@ -21,9 +21,9 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 PROJECTS_DIR = DATA_DIR / "projects"
 MODEL_PATH = DATA_DIR / "ml" / "priority_model.json"
+LABELED_DIR = DATA_DIR / "ml" / "labeled"
 
 DEFAULT_GITHUB_USER = "IsaYanIO"
-EXCLUDE_DIRS = {".git", "node_modules", "vendor", "__pycache__"}
 LEVEL_ORDER = ["low", "medium", "high", "critical"]
 
 FEATURES = [
@@ -261,72 +261,121 @@ def _repo_name(project_name, data):
     return f"{owner}/{name}" if owner and name else project_name
 
 
+def _project_texts(projects_dir=None):
+    """Пары (имя проекта, roadmap.json, sonar_full_data.json) из последних проверок БД."""
+    try:
+        import auth
+
+        with auth.connect() as db:
+            rows = db.execute(
+                """
+                SELECT p.project_key AS name, r.content AS roadmap, s.content AS sonar
+                FROM projects p
+                JOIN LATERAL (
+                    SELECT run_id FROM runs WHERE project_id = p.id
+                    ORDER BY scanned_at DESC NULLS LAST, id DESC LIMIT 1
+                ) lr ON TRUE
+                JOIN project_files r ON r.project_id = p.id
+                    AND r.run_id = lr.run_id AND r.filename = 'roadmap.json'
+                JOIN project_files s ON s.project_id = p.id
+                    AND s.run_id = lr.run_id AND s.filename = 'sonar_full_data.json'
+                ORDER BY p.project_key
+                """
+            ).fetchall()
+        return [(row["name"], row["roadmap"], row["sonar"]) for row in rows]
+    except Exception as exc:  # noqa: BLE001 — ошибка БД важнее обучения
+        raise RuntimeError(f"База данных недоступна: {exc}") from exc
+
+
+def _examples_from_texts(name, roadmap_text, sonar_text):
+    """Примеры одного проекта: (список примеров, запись источника, причина пропуска)."""
+    try:
+        roadmap = json.loads(roadmap_text)
+        data = json.loads(sonar_text)
+    except json.JSONDecodeError:
+        return [], None, None
+    items = roadmap.get("prioritization") or []
+    # Только внешняя разметка (GigaChat/эксперт): свои прогнозы не подмешиваем.
+    if not items or roadmap.get("source") not in ("gigachat", "expert"):
+        reason = f"{name}: источник {roadmap.get('source')}" if items else None
+        return [], None, reason
+    rows = rows_from_data(data)
+    if not rows:
+        return [], None, None
+    context = FeatureContext(data, rows)
+    repo = _repo_name(name, data)
+    project_examples = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        risk = _clamp_int(_num(item.get("technical_risk"), 0.0) or 5)
+        business = _clamp_int(_num(item.get("business_criticality"), 0.0) or 5)
+        level = str(item.get("level") or level_from_score(risk * business)).strip().lower()
+        if level not in LEVEL_ORDER:
+            level = level_from_score(risk * business)
+        row = _find_issue(rows, item)
+        if row is None:
+            row = {
+                "n": 0,
+                "type": str(item.get("type") or "ISSUE"),
+                "file": str(item.get("file") or ""),
+                "line": item.get("line"),
+                "severity": str(item.get("severity") or "UNKNOWN"),
+                "message": str(item.get("message") or ""),
+                "effort": item.get("effort") or "неизвестно",
+                "source": item.get("source") or "sonarqube",
+            }
+        project_examples.append(
+            {
+                "project": name,
+                "repo": repo,
+                "features": context.features(row),
+                "technical_risk": risk,
+                "business_criticality": business,
+                "level": level,
+            }
+        )
+    source = {"project": name, "repo": repo, "examples": len(project_examples)} if project_examples else None
+    return project_examples, source, None
+
+
+def _labeled_texts(projects_dir):
+    """Файлы разметки из <data>/ml/labeled/*.json (свежая разметка GigaChat/эксперта)."""
+    labeled_dir = Path(projects_dir).parent / "ml" / "labeled"
+    items = []
+    for path in sorted(labeled_dir.glob("*.json")):
+        try:
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(bundle, dict):
+            continue
+        roadmap_text = json.dumps(
+            {
+                "source": bundle.get("source") or "gigachat",
+                "prioritization": bundle.get("prioritization") or [],
+            },
+            ensure_ascii=False,
+        )
+        sonar_text = json.dumps(bundle.get("sonar") or {}, ensure_ascii=False)
+        items.append((str(bundle.get("project") or path.stem), roadmap_text, sonar_text))
+    return items
+
+
 def collect_examples(projects_dir=PROJECTS_DIR):
     """Собирает размеченные примеры из выполненных проверок проектов."""
-    projects_dir = Path(projects_dir)
     examples = []
     sources = []
     skipped = []
-    if not projects_dir.is_dir():
-        return examples, sources, skipped
-
-    for project_dir in sorted(projects_dir.iterdir()):
-        if not project_dir.is_dir() or project_dir.name in EXCLUDE_DIRS:
-            continue
-        roadmap_path = project_dir / "roadmap.json"
-        sonar_path = project_dir / "sonar_full_data.json"
-        if not roadmap_path.is_file() or not sonar_path.is_file():
-            continue
-        try:
-            roadmap = json.loads(roadmap_path.read_text(encoding="utf-8"))
-            data = json.loads(sonar_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        items = roadmap.get("prioritization") or []
-        # Только внешняя разметка (GigaChat/эксперт): свои прогнозы не подмешиваем.
-        if not items or roadmap.get("source") not in ("gigachat", "expert"):
-            if items:
-                skipped.append(f"{project_dir.name}: источник {roadmap.get('source')}")
-            continue
-        rows = rows_from_data(data)
-        if not rows:
-            continue
-        context = FeatureContext(data, rows)
-        repo = _repo_name(project_dir.name, data)
-        project_examples = 0
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            risk = _clamp_int(_num(item.get("technical_risk"), 0.0) or 5)
-            business = _clamp_int(_num(item.get("business_criticality"), 0.0) or 5)
-            level = str(item.get("level") or level_from_score(risk * business)).strip().lower()
-            if level not in LEVEL_ORDER:
-                level = level_from_score(risk * business)
-            row = _find_issue(rows, item)
-            if row is None:
-                row = {
-                    "n": 0,
-                    "type": str(item.get("type") or "ISSUE"),
-                    "file": str(item.get("file") or ""),
-                    "line": item.get("line"),
-                    "severity": str(item.get("severity") or "UNKNOWN"),
-                    "message": str(item.get("message") or ""),
-                    "effort": item.get("effort") or "неизвестно",
-                    "source": item.get("source") or "sonarqube",
-                }
-            examples.append(
-                {
-                    "project": project_dir.name,
-                    "repo": repo,
-                    "features": context.features(row),
-                    "technical_risk": risk,
-                    "business_criticality": business,
-                    "level": level,
-                }
-            )
-            project_examples += 1
+    texts = list(_project_texts(projects_dir)) + _labeled_texts(projects_dir)
+    for name, roadmap_text, sonar_text in texts:
+        project_examples, source, reason = _examples_from_texts(name, roadmap_text, sonar_text)
         if project_examples:
-            sources.append({"project": project_dir.name, "repo": repo, "examples": project_examples})
+            examples.extend(project_examples)
+        if source:
+            sources.append(source)
+        if reason:
+            skipped.append(reason)
     return examples, sources, skipped
 
 
@@ -389,7 +438,9 @@ def _fit(train_examples, train_levels):
         for example in train_examples
     ]
     x_train = scaler.fit_transform(x_values)
-    classifier = LogisticRegression(max_iter=3000)
+    # C=5 выбрано по 4-кратной кросс-валидации: меньше штраф за веса
+    # даёт лучшее совпадение с разметкой на маленькой выборке.
+    classifier = LogisticRegression(max_iter=3000, C=5.0)
     classifier.fit(x_train, train_levels)
     classes = [str(label) for label in classifier.classes_]
     mean = [float(value) for value in scaler.mean_]

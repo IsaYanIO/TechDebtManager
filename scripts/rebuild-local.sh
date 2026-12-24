@@ -44,7 +44,7 @@ docker build -q -t techdebtmanager-dashboard:latest "$BUILD_DIR/dashboard"
 
 echo "[3/3] Образ api"
 mkdir -p "$BUILD_DIR/api"
-cp main.py api.py auth.py "$BUILD_DIR/api/"
+cp main.py api.py auth.py priority_ml.py "$BUILD_DIR/api/"
 cat > "$BUILD_DIR/api/Dockerfile" <<'EOF'
 FROM techdebtmanager-pipeline:latest
 WORKDIR /app

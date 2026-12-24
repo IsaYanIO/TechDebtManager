@@ -62,6 +62,9 @@ services:
     environment:
       SONAR_URL: http://sonarqube:9000
       SEMGREP_RULES_DIR: ${SEMGREP_RULES_DIR:-/opt/semgrep-rules}
+    # host.docker.internal — локальный PostgreSQL на компьютере (AUTH_DB_HOST).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:

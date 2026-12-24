@@ -11,11 +11,9 @@ import {
 import CheckDialog from './CheckDialog';
 import Login from './Login';
 import Account from './Account';
+import Admin from './Admin';
 import './App.css';
 import './theme-dark.css';
-
-// В Docker файлы отдаёт nginx (alias /srv/data), в dev-режиме — плагин из vite.config.js
-const DATA_BASE = '/data';
 
 // Секция отчёта, которую можно свернуть кнопкой-заголовком.
 function CollapsibleSection({ title, subtitle, actions, children, defaultOpen = true }) {
@@ -54,10 +52,14 @@ const FILTERS = [
   { id: 'low', label: 'Низко' },
 ];
 
-async function fetchPipelineFile(directory, name, { optional = false, run = null } = {}) {
-  let base = directory ? `${DATA_BASE}/projects/${encodeURIComponent(directory)}` : DATA_BASE;
-  if (run) base += `/runs/${encodeURIComponent(run)}`;
-  const response = await fetch(`${base}/${name}`, { cache: 'no-store' });
+// Файлы отчёта отдаёт API: он проверяет доступ пользователя к репозиторию.
+async function fetchPipelineFile(projectKey, name, { optional = false, run = null } = {}) {
+  if (!projectKey) throw new Error(`${name}: проект не выбран`);
+  const query = run ? `?run=${encodeURIComponent(run)}` : '';
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectKey)}/files/${name}${query}`,
+    { cache: 'no-store' },
+  );
   if (optional && response.status === 404) return null;
   if (!response.ok) {
     throw new Error(`${name}: HTTP ${response.status}`);
@@ -93,15 +95,15 @@ async function prepareProject(project) {
   }
 }
 
-async function loadPipelineData(directory, { withReport = true, run = null } = {}) {
+async function loadPipelineData(projectKey, { withReport = true, run = null } = {}) {
   const [reportResponse, sonarResponse, semgrepResponse, roadmapResponse, comparisonResponse] = await Promise.all([
     withReport
-      ? fetchPipelineFile(directory, 'gigachat_explanations.txt', { optional: true, run })
+      ? fetchPipelineFile(projectKey, 'gigachat_explanations.txt', { optional: true, run })
       : null,
-    fetchPipelineFile(directory, 'sonar_full_data.json', { optional: true, run }),
-    fetchPipelineFile(directory, 'semgrep_full_data.json', { optional: true, run }),
-    fetchPipelineFile(directory, 'roadmap.json', { optional: true, run }),
-    fetchPipelineFile(directory, 'comparison.json', { optional: true, run }),
+    fetchPipelineFile(projectKey, 'sonar_full_data.json', { optional: true, run }),
+    fetchPipelineFile(projectKey, 'semgrep_full_data.json', { optional: true, run }),
+    fetchPipelineFile(projectKey, 'roadmap.json', { optional: true, run }),
+    fetchPipelineFile(projectKey, 'comparison.json', { optional: true, run }),
   ]);
 
   if (!sonarResponse) {
@@ -361,6 +363,7 @@ function App() {
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
   const [checkOpen, setCheckOpen] = useState(false);
+  const [checkSession, setCheckSession] = useState(0);
   const [rescanProject, setRescanProject] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [projects, setProjects] = useState([]);
@@ -371,6 +374,7 @@ function App() {
   const [deleting, setDeleting] = useState(false);
   const [projectActionError, setProjectActionError] = useState('');
   const [accountOpen, setAccountOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef(null);
 
@@ -397,6 +401,17 @@ function App() {
   }, [menuOpen]);
 
   const refreshData = useCallback(() => setReloadKey((value) => value + 1), []);
+
+  // После проверки обновляем счётчик использованных репозиториев в профиле.
+  const refreshAfterCheck = useCallback(() => {
+    refreshData();
+    fetch('/api/auth/me', { cache: 'no-store' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((account) => {
+        if (account) setUser(account);
+      })
+      .catch(() => {});
+  }, [refreshData]);
 
   // Проверяем сессию: без входа дашборд не показывает данные.
   useEffect(() => {
@@ -442,7 +457,7 @@ function App() {
 
       try {
         await prepareProject(project);
-        const loaded = await loadPipelineData(project?.directory ?? null, {
+        const loaded = await loadPipelineData(project?.project_key ?? null, {
           withReport: project ? project.has_report : true,
         });
         if (!active) return;
@@ -462,12 +477,18 @@ function App() {
   // чтобы новый результат лёг в ту же папку проекта.
   const openCheck = useCallback((project = null) => {
     setRescanProject(project);
+    setCheckSession((value) => value + 1);
     setCheckOpen(true);
   }, []);
 
   const closeCheck = useCallback(() => {
     setCheckOpen(false);
     setRescanProject(null);
+  }, []);
+
+  // Возврат из мини-панели сканирования: окно открывается с тем же процессом.
+  const reopenCheck = useCallback(() => {
+    setCheckOpen(true);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -478,6 +499,7 @@ function App() {
     setActiveDirectory(null);
     setHistoryEmpty(false);
     setAccountOpen(false);
+    setAdminOpen(false);
   }, []);
 
   const selectProject = useCallback(
@@ -492,7 +514,9 @@ function App() {
       try {
         await prepareProject(project);
         setData(
-          await loadPipelineData(directory, { withReport: project ? project.has_report : true }),
+          await loadPipelineData(project?.project_key ?? null, {
+            withReport: project ? project.has_report : true,
+          }),
         );
       } catch (err) {
         setError(err.message);
@@ -512,7 +536,7 @@ function App() {
       setError('');
       try {
         setData(
-          await loadPipelineData(activeDirectory, {
+          await loadPipelineData(project?.project_key ?? null, {
             withReport: true,
             run: nextRun,
           }),
@@ -618,6 +642,16 @@ function App() {
     return <Login onSuccess={setUser} />;
   }
 
+  if (adminOpen && user.role === 'admin') {
+    return (
+      <Admin
+        user={user}
+        onBack={() => setAdminOpen(false)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   if (accountOpen) {
     return (
       <Account
@@ -713,6 +747,18 @@ function App() {
 
               {menuOpen && (
                 <div className="user-menu-pop" role="menu">
+                  {user.role === 'admin' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setAdminOpen(true);
+                      }}
+                    >
+                      Пользователи
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -816,7 +862,7 @@ function App() {
               </button>
             )}
 
-            {activeProject && (
+            {activeProject && activeProject.can_delete !== false && (
               <button
                 type="button"
                 className="ghost-button project-remove"
@@ -1283,7 +1329,9 @@ function App() {
       <CheckDialog
         open={checkOpen}
         onClose={closeCheck}
-        onFinished={refreshData}
+        onReopen={reopenCheck}
+        onFinished={refreshAfterCheck}
+        session={checkSession}
         initialRepo={rescanProject?.repo_url || ''}
         projectKey={rescanProject?.project_key || null}
       />

@@ -28,13 +28,36 @@ import main as pipeline
 
 pipeline.load_env_file(pipeline.BASE_DIR / ".env")
 
-app = FastAPI(title="TechDebtManager API", version="1.0.0")
+API_DOCS = (os.environ.get("API_DOCS") or "").strip().lower() in ("1", "true", "yes")
+app = FastAPI(
+    title="TechDebtManager API",
+    version="1.0.0",
+    docs_url="/docs" if API_DOCS else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if API_DOCS else None,
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+COOKIE_SECURE = (os.environ.get("AUTH_COOKIE_SECURE") or "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 AUTH_USERNAME = (os.environ.get("AUTH_USERNAME") or "Admin").strip() or "Admin"
 # Пароль не хранится в коде: если AUTH_PASSWORD не задан, он генерируется при
-# создании учётной записи и пишется в data/auth_initial_password.txt.
+# создании учётной записи и печатается в лог API.
 AUTH_PASSWORD = (os.environ.get("AUTH_PASSWORD") or "").strip()
-AUTH_PASSWORD_FILE = pipeline.DATA_DIR / "auth_initial_password.txt"
 
 
 def bootstrap_auth():
@@ -49,23 +72,17 @@ def bootstrap_auth():
     password = AUTH_PASSWORD
     if not password:
         password = secrets.token_urlsafe(12)
-        AUTH_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-        AUTH_PASSWORD_FILE.write_text(
-            f"{AUTH_USERNAME}: {password}\n",
-            encoding="utf-8",
-        )
 
-    auth.set_credentials(AUTH_USERNAME, password)
-    print(f"[auth] Учётная запись {AUTH_USERNAME} готова", flush=True)
+    auth.set_credentials(AUTH_USERNAME, password, role="admin")
+    print(f"[auth] Учётная запись {AUTH_USERNAME} готова (администратор)", flush=True)
     if not AUTH_PASSWORD:
-        print(f"[auth] Пароль записан в {AUTH_PASSWORD_FILE}", flush=True)
+        print(f"[auth] Сгенерирован пароль: {password}", flush=True)
 
 
 bootstrap_auth()
 
 # Цель SLA: одна проверка должна занимать не больше 15 минут.
 CHECK_SLA_SECONDS = int(os.environ.get("CHECK_SLA_SECONDS") or 900)
-SCHEDULE_PATH = pipeline.DATA_DIR / "schedule.json"
 _scheduler_thread = None
 _scheduler_stop = threading.Event()
 
@@ -75,12 +92,7 @@ _cancel_events = {}
 _lock = threading.RLock()
 _active_job_id = None
 
-# История проверок: data/projects/<проект>/ и общий индекс для дашборда
-PROJECTS_DIR = pipeline.DATA_DIR / "projects"
-PROJECTS_INDEX_PATH = PROJECTS_DIR / "index.json"
-# Проекты, удалённые из истории, но ещё присутствующие в SonarQube: показывать их
-# в списке нельзя. Запись живёт только до успешного удаления из SonarQube.
-PROJECTS_HIDDEN_PATH = PROJECTS_DIR / "hidden.json"
+# Проекты, проверки и файлы отчётов хранятся в PostgreSQL.
 PROJECTS_HISTORY_LIMIT = 50
 # Цель пилота: Change lead time должен снизиться на 15% и более после внедрения рекомендаций.
 CHANGE_LEAD_TIME_TARGET_PERCENT = -15.0
@@ -130,14 +142,6 @@ def ensure_not_cancelled(cancel_event):
         raise pipeline.JobCancelled("Проверка отменена")
 
 
-def restore_latest_result():
-    """Возвращает корневые файлы data/ к последней сохранённой проверке."""
-    try:
-        sync_latest_result()
-    except OSError as exc:
-        pipeline.log(f"⚠️  Не удалось восстановить прошлый результат: {exc}")
-
-
 def sanitize_project_key(*parts):
     joined = "-".join(str(part).strip() for part in parts if part and str(part).strip())
     return re.sub(r"[^A-Za-z0-9_.:-]+", "-", joined).strip("-.")
@@ -181,26 +185,15 @@ def safe_dir_name(project_key):
 
 def read_projects_index():
     """Список ранее просканированных проектов (сначала самые свежие)."""
-    try:
-        entries = json.loads(PROJECTS_INDEX_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    return entries if isinstance(entries, list) else []
+    return auth.list_projects(PROJECTS_HISTORY_LIMIT)
 
 
 def read_hidden_projects():
-    try:
-        entries = json.loads(PROJECTS_HIDDEN_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    return [key for key in entries if isinstance(key, str)] if isinstance(entries, list) else []
+    return auth.list_hidden_projects()
 
 
 def write_hidden_projects(keys):
-    PROJECTS_HIDDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PROJECTS_HIDDEN_PATH.write_text(
-        json.dumps(sorted(set(keys)), indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    auth.set_hidden_projects(keys)
 
 
 def hide_project(project_key):
@@ -216,20 +209,17 @@ def unhide_project(project_key):
         write_hidden_projects([key for key in keys if key != project_key])
 
 
-def read_project_runs(directory):
-    try:
-        entries = json.loads((directory / "index.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    return entries if isinstance(entries, list) else []
+def read_project_runs(project_key):
+    return auth.list_project_runs(project_key, PROJECTS_HISTORY_LIMIT)
 
 
-def new_run_id(directory):
-    """Имя папки проверки: время в UTC, без двоеточий (Windows-совместимо)."""
+def new_run_id(existing_runs=()):
+    """Идентификатор проверки: время в UTC, без двоеточий."""
     base = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    used = {item.get("run") for item in existing_runs if isinstance(item, dict)}
     run_id = base
     attempt = 2
-    while (directory / "runs" / run_id).exists():
+    while run_id in used:
         run_id = f"{base}-{attempt}"
         attempt += 1
     return run_id
@@ -294,34 +284,23 @@ def snapshot_from_sonar_payload(payload, issues_count=None, captured_at=None):
 
 
 def snapshot_from_directory(directory, issues_count=None, captured_at=None):
+    """Снимок метрик из рабочего файла SonarQube текущей проверки."""
+    path = Path(directory) / pipeline.SONAR_DATA_PATH.name
     try:
-        payload = json.loads(
-            (Path(directory) / pipeline.SONAR_DATA_PATH.name).read_text(encoding="utf-8")
-        )
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         payload = {}
     return snapshot_from_sonar_payload(payload, issues_count, captured_at)
 
 
-def snapshot_for_run(directory, run_entry):
-    """Снимок метрик прошлой проверки: из индекса или из её sonar_full_data.json."""
+def snapshot_for_run(run_entry):
+    """Снимок метрик прошлой проверки из записи запуска в базе."""
     if not isinstance(run_entry, dict):
         return None
     snapshot = run_entry.get("snapshot")
     if isinstance(snapshot, dict) and isinstance(snapshot.get("metrics"), dict):
         return snapshot
-
-    run_id = run_entry.get("run")
-    if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
-        return None
-    sonar_file = directory / "runs" / run_id / pipeline.SONAR_DATA_PATH.name
-    try:
-        payload = json.loads(sonar_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return snapshot_from_sonar_payload(
-        payload, run_entry.get("issues"), run_entry.get("scanned_at")
-    )
+    return None
 
 
 def build_comparison(current_snapshot, previous_snapshot, previous_entry, current_entry):
@@ -387,37 +366,14 @@ def build_comparison(current_snapshot, previous_snapshot, previous_entry, curren
 def save_project_result(
     project_key, repo, duration_seconds, issues, repo_url=None, branch=None, sla_met=None
 ):
-    """Сохраняет проверку в data/projects/<проект>/runs/<время> и обновляет индексы."""
-    directory = PROJECTS_DIR / safe_dir_name(project_key)
-    directory.mkdir(parents=True, exist_ok=True)
-
-    existing_runs = read_project_runs(directory)
-    run_id = new_run_id(directory)
-    run_dir = directory / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    for source in (
-        pipeline.SONAR_DATA_PATH,
-        pipeline.SEMGREP_DATA_PATH,
-        pipeline.GIGACHAT_REPORT_PATH,
-        pipeline.ROADMAP_PATH,
-    ):
-        if source.exists():
-            # Самый свежий результат — рядом с папками проверок, история — в runs/.
-            shutil.copy2(source, directory / source.name)
-            shutil.copy2(source, run_dir / source.name)
-
-    # Если Semgrep в этой проверке не сработал, не показываем отчёт прошлой проверки.
-    if not pipeline.SEMGREP_DATA_PATH.exists():
-        for stale in (directory / pipeline.SEMGREP_DATA_PATH.name, run_dir / pipeline.SEMGREP_DATA_PATH.name):
-            if stale.exists():
-                stale.unlink()
-
+    """Сохраняет проект, проверку и файлы отчётов в PostgreSQL."""
+    existing_runs = read_project_runs(project_key)
+    run_id = new_run_id(existing_runs)
     scanned_at = now()
 
     entry = {
         "project_key": project_key,
-        "directory": directory.name,
+        "directory": safe_dir_name(project_key),
         "run": run_id,
         "repo": repo,
         "repo_url": repo_url or f"https://github.com/{repo}",
@@ -429,12 +385,9 @@ def save_project_result(
     }
 
     # Снимок метрик этой проверки и сравнение с предыдущей («до/после»).
-    snapshot = snapshot_from_directory(directory, issues, scanned_at)
-    (run_dir / SNAPSHOT_FILENAME).write_text(
-        json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    snapshot = snapshot_from_directory(pipeline.DATA_DIR, issues, scanned_at)
     previous_entry = existing_runs[0] if existing_runs else None
-    previous_snapshot = snapshot_for_run(directory, previous_entry)
+    previous_snapshot = snapshot_for_run(previous_entry)
     if previous_entry is not None and previous_snapshot is not None:
         comparison = build_comparison(snapshot, previous_snapshot, previous_entry, entry)
     else:
@@ -442,62 +395,35 @@ def save_project_result(
             "available": False,
             "reason": "Это первая проверка проекта — сравнивать не с чем.",
         }
-    for target in (run_dir / COMPARISON_FILENAME, directory / COMPARISON_FILENAME):
-        target.write_text(
-            json.dumps(comparison, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
 
-    runs = [item for item in existing_runs if item.get("run") != run_id]
-    runs.insert(
-        0,
+    auth.save_project_entry(
+        entry,
         {
             "run": run_id,
             "scanned_at": scanned_at,
             "duration_seconds": duration_seconds,
             "issues": issues,
+            "sla_met": sla_met,
             "snapshot": snapshot,
         },
     )
-    (directory / "index.json").write_text(
-        json.dumps(runs[:PROJECTS_HISTORY_LIMIT], indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
 
+    files = {
+        SNAPSHOT_FILENAME: json.dumps(snapshot, indent=2, ensure_ascii=False),
+        COMPARISON_FILENAME: json.dumps(comparison, indent=2, ensure_ascii=False),
+    }
+    for source in (
+        pipeline.SONAR_DATA_PATH,
+        pipeline.SEMGREP_DATA_PATH,
+        pipeline.GIGACHAT_REPORT_PATH,
+        pipeline.ROADMAP_PATH,
+    ):
+        if source.is_file():
+            files[source.name] = source.read_text(encoding="utf-8")
+    auth.save_project_files(project_key, run_id, files)
     # Новая проверка возвращает проект в историю, даже если его удаляли.
     unhide_project(project_key)
-
-    entries = [item for item in read_projects_index() if item.get("project_key") != project_key]
-    entries.insert(0, entry)
-    PROJECTS_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PROJECTS_INDEX_PATH.write_text(
-        json.dumps(entries[:PROJECTS_HISTORY_LIMIT], indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
     return entry
-
-
-def sync_latest_result():
-    """Корневые data/sonar_full_data.json и gigachat_explanations.txt — копия
-    последней проверки. После удаления проекта обновляет их или удаляет."""
-    entries = read_projects_index()
-    directory = None
-    if entries:
-        first = entries[0]
-        name = first.get("directory") or safe_dir_name(first.get("project_key") or "")
-        directory = PROJECTS_DIR / name
-
-    for filename in (
-        pipeline.SONAR_DATA_PATH.name,
-        pipeline.SEMGREP_DATA_PATH.name,
-        pipeline.GIGACHAT_REPORT_PATH.name,
-        pipeline.ROADMAP_PATH.name,
-    ):
-        target = pipeline.DATA_DIR / filename
-        source = (directory / filename) if directory is not None else None
-        if source is not None and source.is_file():
-            shutil.copy2(source, target)
-        elif target.is_file():
-            target.unlink()
 
 
 def project_prefix():
@@ -577,18 +503,20 @@ def delete_sonar_project(project_key):
 
 def purge_hidden_projects():
     """Дочищает проекты, удалённые старой версией: убирает их из SonarQube и
-    из hidden.json. Если в истории или в data/projects проект ещё есть, запись
-    остаётся, чтобы он не появился в списке раньше времени."""
+    из базы (флаг hidden). Если в истории или в data/projects проект ещё есть,
+    запись остаётся, чтобы он не появился в списке раньше времени."""
     hidden = read_hidden_projects()
     if not hidden:
         return
-    saved = {item.get("project_key") for item in read_projects_index()}
     remaining = []
     for key in hidden:
-        if key in saved or (PROJECTS_DIR / safe_dir_name(key)).is_dir():
+        if auth.get_project(key) is not None:
             remaining.append(key)
         elif delete_sonar_project(key) == "unavailable":
             remaining.append(key)
+        else:
+            # Проекта в SonarQube уже нет: место по тарифу свободно.
+            auth.release_project_repos(key)
     if set(remaining) != set(hidden):
         write_hidden_projects(remaining)
 
@@ -599,29 +527,38 @@ def sonar_components():
     sonar_token = pipeline.read_setting("SONAR_TOKEN")
     if not sonar_token:
         return []
-    try:
-        data = pipeline.sonar_get("/api/projects/search", sonar_url, sonar_token, {"ps": 500})
-    except pipeline.PipelineError:
-        return []
-    return data.get("components") or []
+    components = []
+    page = 1
+    while True:
+        try:
+            data = pipeline.sonar_get(
+                "/api/projects/search",
+                sonar_url,
+                sonar_token,
+                {"ps": 500, "p": page},
+            )
+        except pipeline.PipelineError:
+            # Пустой список: SonarQube недоступен, чистку мест не запускаем.
+            return []
+        batch = data.get("components") or []
+        components.extend(batch)
+        if not batch or len(components) >= data.get("total", 0):
+            return components
+        page += 1
 
 
-def project_runs(directory):
-    """Список проверок проекта для вкладок в дашборде (сначала свежие)."""
-    runs = read_project_runs(PROJECTS_DIR / directory)
-    result = []
-    for item in runs:
-        if not isinstance(item, dict) or not item.get("run"):
-            continue
-        result.append(
-            {
-                "run": item.get("run"),
-                "scanned_at": item.get("scanned_at"),
-                "duration_seconds": item.get("duration_seconds"),
-                "issues": item.get("issues"),
-            }
-        )
-    return result
+def release_missing_repos(components, prefix):
+    """Освобождает место по тарифу за проекты, удалённые прямо в SonarQube.
+
+    Работает, только когда SonarQube ответил. Если он недоступен, список пуст
+    и чистка не идёт: иначе пропали бы все места пользователей.
+    """
+    if not components:
+        return
+    keys = {item.get("key") for item in components if item.get("key")}
+    for key in auth.list_repo_project_keys():
+        if key.startswith(prefix) and key not in keys:
+            auth.release_project_repos(key)
 
 
 def build_projects_list():
@@ -637,12 +574,17 @@ def build_projects_list():
     items = []
     seen = set()
 
-    for component in sonar_components():
+    components = sonar_components()
+    release_missing_repos(components, prefix)
+    all_files = auth.list_project_file_names()
+    all_runs = auth.list_all_project_runs()
+    for component in components:
         key = component.get("key")
         if not key or not key.startswith(prefix) or key in hidden:
             continue
         seen.add(key)
         entry = saved.get(key) or {}
+        files = all_files.get(key, set())
         directory = entry.get("directory") or safe_dir_name(key)
         items.append(
             {
@@ -656,15 +598,16 @@ def build_projects_list():
                 "duration_seconds": entry.get("duration_seconds"),
                 "sla_met": entry.get("sla_met"),
                 "issues": entry.get("issues"),
-                "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
-                "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
-                "runs": project_runs(directory),
+                "has_data": "sonar_full_data.json" in files,
+                "has_report": "gigachat_explanations.txt" in files,
+                "runs": all_runs.get(key, []),
             }
         )
 
     for key, entry in saved.items():
         if key in seen or key in hidden:
             continue
+        files = all_files.get(key, set())
         directory = entry.get("directory") or safe_dir_name(key)
         items.append(
             {
@@ -678,9 +621,9 @@ def build_projects_list():
                 "duration_seconds": entry.get("duration_seconds"),
                 "sla_met": entry.get("sla_met"),
                 "issues": entry.get("issues"),
-                "has_data": (PROJECTS_DIR / directory / "sonar_full_data.json").is_file(),
-                "has_report": (PROJECTS_DIR / directory / "gigachat_explanations.txt").is_file(),
-                "runs": project_runs(directory),
+                "has_data": "sonar_full_data.json" in files,
+                "has_report": "gigachat_explanations.txt" in files,
+                "runs": all_runs.get(key, []),
             }
         )
 
@@ -688,9 +631,13 @@ def build_projects_list():
     return items
 
 
-def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=None):
+def run_job(
+    job_id, repo_url, branch, git_token, project_key=None, cancel_event=None,
+    user_id=None, repo_key=None,
+):
     global _active_job_id
     started = time.monotonic()
+    project_key = None
     try:
         ensure_not_cancelled(cancel_event)
         _host, owner, repo = pipeline.parse_repo_url(repo_url)
@@ -741,91 +688,29 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
             )
 
         # Ключ проекта содержит ветку: проверки разных веток ложатся в разные
-        # проекты SonarQube и в разные папки data/projects/<проект>-<ветка>/.
+        # проекты SonarQube.
         branch_name = pipeline.git_branch_name(destination) or branch
         project_key = project_key_for(owner, repo, branch_name)
-        sonar_error = None
-        try:
-            ensure_not_cancelled(cancel_event)
-            task_id = pipeline.run_sonar_scanner(
-                destination, project_key, sonar_url, sonar_token, cancel_event=cancel_event
-            )
-            pipeline.wait_for_computation(
-                project_key,
-                sonar_url,
-                sonar_token,
-                timeout=600,
-                task_id=task_id,
-                cancel_event=cancel_event,
-            )
-        except pipeline.PipelineError as exc:
-            # Некоторые стеки (например, Swift/Objective-C, Dart, C/C++) открытая
-            # SonarQube не разбирает. Не останавливаем проверку: Semgrep проверит
-            # проект сам, а в отчёте останется причина пропуска SonarQube.
-            sonar_error = str(exc)
-            pipeline.log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
-            update_job(
-                job_id,
-                stage="collecting",
-                message="SonarQube пропустил этот стек — перехожу к Semgrep",
-            )
-        else:
-            update_job(job_id, stage="collecting", message="Собираю метрики SonarQube")
+
+        def notify_stage(stage, message):
+            update_job(job_id, stage=stage, message=message)
 
         ensure_not_cancelled(cancel_event)
-        if sonar_error:
-            payload = pipeline.write_empty_sonar_data(
-                project_key,
-                sonar_url,
-                sonar_error,
-                source=destination,
-                repo_url=repo_url,
-                branch=branch,
-                token=git_token or "",
-            )
-        else:
-            try:
-                payload = pipeline.collect_sonar_data(
-                    project_key,
-                    sonar_url,
-                    sonar_token,
-                    source=destination,
-                    repo_url=repo_url,
-                    branch=branch,
-                    token=git_token or "",
-                )
-            except pipeline.PipelineError as exc:
-                sonar_error = str(exc)
-                pipeline.log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
-                payload = pipeline.write_empty_sonar_data(
-                    project_key,
-                    sonar_url,
-                    sonar_error,
-                    source=destination,
-                    repo_url=repo_url,
-                    branch=branch,
-                    token=git_token or "",
-                )
-        try:
-            ensure_not_cancelled(cancel_event)
-            update_job(
-                job_id,
-                stage="semgrep",
-                message=(
-                    f"Тип проекта: {pipeline.semgrep_profile_summary(profile)}. "
-                    "Semgrep проверяет безопасность кода"
-                ),
-            )
-            pipeline.run_semgrep(
-                destination, project_key=project_key, cancel_event=cancel_event
-            )
-            ensure_not_cancelled(cancel_event)
-            merged = pipeline.merge_semgrep_into_sonar_data(project_key)
-            if merged is not None:
-                payload = merged
-        except pipeline.PipelineError as exc:
-            pipeline.log(f"⚠️  Semgrep не выполнен: {exc}")
-            pipeline._remove_file(pipeline.SEMGREP_DATA_PATH)
+        result = pipeline.analyze_source(
+            destination,
+            project_key,
+            sonar_url,
+            sonar_token,
+            cancel_event=cancel_event,
+            profile=profile,
+            repo_url=repo_url,
+            branch=branch,
+            token=git_token or "",
+            sonar_timeout=600,
+            notify=notify_stage,
+        )
+        payload = result["payload"]
+        sonar_error = result["sonar_error"]
         issues = payload.get("issues") or []
         semgrep_issues = len(
             [item for item in issues if isinstance(item, dict) and item.get("source") == "semgrep"]
@@ -837,20 +722,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
             update_job(
                 job_id,
                 stage="planning",
-                message="ML-модель оценивает риски и приоритеты проблем",
-            )
-            pipeline.prioritize_and_build_roadmap(
-                pipeline.SONAR_DATA_PATH,
-                pipeline.ROADMAP_PATH,
-                "",
-                model,
-                cancel_event=cancel_event,
-            )
-            ensure_not_cancelled(cancel_event)
-            update_job(
-                job_id,
-                stage="analyzing",
-                message="GigaChat объясняет каждый пункт и предлагает рефакторинг",
+                message="ML-модель и GigaChat оценивают риски, приоритеты и строят roadmap",
             )
             pipeline.prioritize_and_build_roadmap(
                 pipeline.SONAR_DATA_PATH,
@@ -860,6 +732,11 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
                 cancel_event=cancel_event,
             )
             ensure_not_cancelled(cancel_event)
+            update_job(
+                job_id,
+                stage="analyzing",
+                message="GigaChat объясняет каждый пункт и предлагает рефакторинг",
+            )
             pipeline.explain_and_rank_with_gigachat(
                 pipeline.SONAR_DATA_PATH,
                 pipeline.GIGACHAT_REPORT_PATH,
@@ -898,6 +775,10 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
             branch=branch_name,
             sla_met=sla_met,
         )
+        if user_id is not None and repo_key:
+            auth.record_user_repo(user_id, repo_key, project_key)
+        # Отчёт уже в базе: рабочие файлы этапов больше не нужны.
+        pipeline.cleanup_stage_files()
 
         update_job(
             job_id,
@@ -920,9 +801,7 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
             },
         )
     except pipeline.JobCancelled:
-        # Результат этой проверки не сохраняется: в папке проекта и в data/
-        # остаётся предыдущая проверка.
-        restore_latest_result()
+        # Результат этой проверки не сохраняется: в базе остаётся предыдущая.
         update_job(
             job_id,
             status="cancelled",
@@ -936,10 +815,8 @@ def run_job(job_id, repo_url, branch, git_token, project_key=None, cancel_event=
             finished_at=now(),
         )
     except pipeline.PipelineError as exc:
-        restore_latest_result()
         update_job(job_id, status="error", message=str(exc), error=str(exc), finished_at=now())
     except Exception as exc:  # noqa: BLE001 — показываем пользователю любую ошибку запуска
-        restore_latest_result()
         update_job(
             job_id,
             status="error",
@@ -970,22 +847,110 @@ def health():
     return {"status": "ok"}
 
 
+LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES") or 10)
+LOGIN_MAX_FAILURES_PER_IP = int(os.environ.get("LOGIN_MAX_FAILURES_PER_IP") or 30)
+LOGIN_WINDOW_SECONDS = int(os.environ.get("LOGIN_WINDOW_SECONDS") or 300)
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def _client_ip(request):
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    return request.client.host if request.client else "unknown"
+
+
+def _login_rate_keys(request, username):
+    ip = _client_ip(request)
+    return (
+        (f"ip:{ip}|{username.lower()}", LOGIN_MAX_FAILURES),
+        (f"ip:{ip}", LOGIN_MAX_FAILURES_PER_IP),
+    )
+
+
+def _prune_login_failures(key, now):
+    fails = [
+        stamp
+        for stamp in _login_failures.get(key, [])
+        if now - stamp < LOGIN_WINDOW_SECONDS
+    ]
+    if fails:
+        _login_failures[key] = fails
+    else:
+        _login_failures.pop(key, None)
+    return fails
+
+
+def check_login_rate(request, username):
+    """Ограничивает перебор пароля: по паре IP+логин и по IP."""
+    now = time.monotonic()
+    with _login_lock:
+        for key, limit in _login_rate_keys(request, username):
+            fails = _prune_login_failures(key, now)
+            if len(fails) >= limit:
+                wait = int(LOGIN_WINDOW_SECONDS - (now - fails[0])) + 1
+                raise HTTPException(
+                    status_code=429,
+                    detail="Слишком много попыток входа. Повторите позже.",
+                    headers={"Retry-After": str(max(1, wait))},
+                )
+
+
+def record_login_failure(request, username):
+    now = time.monotonic()
+    with _login_lock:
+        for key, _limit in _login_rate_keys(request, username):
+            _login_failures.setdefault(key, []).append(now)
+        # Не даём словарю расти без предела при переборе многих логинов.
+        if len(_login_failures) > 5000:
+            for key in list(_login_failures):
+                _prune_login_failures(key, now)
+
+
+def clear_login_failures(request, username):
+    with _login_lock:
+        for key, _limit in _login_rate_keys(request, username):
+            _login_failures.pop(key, None)
+
+
+def request_is_https(request):
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0]
+    if proto.strip():
+        return proto.strip().lower() == "https"
+    return request.url.scheme == "https"
+
+
+def logout_cookie_kwargs(request):
+    return {
+        "httponly": True,
+        "samesite": "lax",
+        "path": "/",
+        "secure": COOKIE_SECURE or request_is_https(request),
+    }
+
+
 @app.post("/api/auth/login")
-def login(payload: LoginRequest, response: Response):
-    user = auth.authenticate(payload.username.strip(), payload.password)
+def login(payload: LoginRequest, request: Request, response: Response):
+    username = payload.username.strip()
+    check_login_rate(request, username)
+    old_token = request.cookies.get(auth.COOKIE_NAME)
+    user = auth.authenticate(username, payload.password)
     if user is None:
+        record_login_failure(request, username)
         raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+    clear_login_failures(request, username)
+    if old_token:
+        auth.delete_session(old_token)
 
     token = auth.create_session(user["id"])
     response.set_cookie(
         auth.COOKIE_NAME,
         token,
         max_age=auth.SESSION_TTL_HOURS * 3600,
-        httponly=True,
-        samesite="lax",
-        path="/",
+        **logout_cookie_kwargs(request),
     )
-    return {"username": user["username"]}
+    return user
 
 
 @app.post("/api/auth/logout")
@@ -998,6 +963,39 @@ def logout(request: Request, response: Response):
 @app.get("/api/auth/me")
 def me(user=Depends(current_user)):
     return user
+
+
+def current_admin(user=Depends(current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Нужны права администратора")
+    return user
+
+
+# Файлы проекта, которые можно получить только с доступом к репозиторию.
+PROJECT_DATA_FILES = (
+    "sonar_full_data.json",
+    "semgrep_full_data.json",
+    "gigachat_explanations.txt",
+    "roadmap.json",
+    "comparison.json",
+)
+
+
+def require_project_access(user, project_key):
+    """Доступ к репозиторию есть у администратора, владельца и тех, кому его выдали."""
+    if user.get("role") == "admin":
+        return
+    if not auth.user_has_project_access(user["id"], project_key):
+        raise HTTPException(status_code=403, detail="Нет доступа к этому репозиторию")
+
+
+def require_job_access(job, user):
+    """Статус и отмена проверки доступны только тому, кто её запустил, и админу."""
+    if user.get("role") == "admin":
+        return
+    owner = job.get("user_id")
+    if owner is None or owner != user["id"]:
+        raise HTTPException(status_code=403, detail="Нет доступа к этой проверке")
 
 
 class PasswordChangeRequest(BaseModel):
@@ -1025,48 +1023,221 @@ def change_password(
     return {"status": "ok"}
 
 
+class AdminUserCreate(BaseModel):
+    username: str = Field(min_length=2, max_length=50)
+    password: str = Field(min_length=6, max_length=200)
+    role: str = Field(default="user", max_length=20)
+    plan: str | None = Field(default=None, max_length=20)
+
+
+class AdminUserUpdate(BaseModel):
+    role: str | None = Field(default=None, max_length=20)
+    plan: str | None = Field(default=None, max_length=20)
+    password: str | None = Field(default=None, min_length=6, max_length=200)
+
+
+@app.get("/api/admin/users")
+def admin_list_users(_admin=Depends(current_admin)):
+    return {
+        "users": auth.list_users(),
+        "roles": auth.list_roles(),
+        "plans": auth.list_plans(),
+    }
+
+
+@app.get("/api/admin/audit")
+def admin_audit_log(limit: int = 100, _admin=Depends(current_admin)):
+    """Журнал действий администраторов."""
+    return {"entries": auth.list_audit_log(limit)}
+
+
+@app.get("/api/admin/users/{user_id}/plan-history")
+def admin_user_plan_history(user_id: int, _admin=Depends(current_admin)):
+    """История смены тарифов пользователя."""
+    if auth.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    return {"history": auth.list_plan_history(user_id)}
+
+
+@app.post("/api/admin/users")
+def admin_create_user(payload: AdminUserCreate, _admin=Depends(current_admin)):
+    username = payload.username.strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="Укажите логин")
+    if auth.user_exists(username):
+        raise HTTPException(status_code=409, detail="Такой логин уже занят")
+    role = (payload.role or "user").strip().lower()
+    if role == "admin" and payload.plan:
+        raise HTTPException(status_code=400, detail="У администратора нет тарифа")
+    try:
+        user = auth.create_user(
+            username, payload.password, role, payload.plan, actor_id=_admin["id"]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return user
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(
+    user_id: int, payload: AdminUserUpdate, admin=Depends(current_admin)
+):
+    target = auth.get_user(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+    result = dict(target)
+    new_role = target["role"]
+    if payload.role is not None:
+        role = payload.role.strip().lower()
+        if role not in auth.ROLE_CODES:
+            raise HTTPException(status_code=400, detail="Неизвестная роль")
+        if target["role"] == "admin" and role != "admin":
+            if target["id"] == admin["id"]:
+                raise HTTPException(
+                    status_code=400, detail="Нельзя снять роль с самого себя"
+                )
+            if auth.count_admins() <= 1:
+                raise HTTPException(
+                    status_code=400, detail="В системе должен остаться администратор"
+                )
+        updated = auth.update_user_role(user_id, role, actor_id=admin["id"])
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+        result.update(updated)
+        new_role = role
+
+    if payload.plan is not None:
+        if new_role == "admin":
+            raise HTTPException(status_code=400, detail="У администратора нет тарифа")
+        try:
+            changed_plan = auth.update_user_plan(
+                user_id, payload.plan, actor_id=admin["id"]
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if changed_plan is None:
+            raise HTTPException(status_code=400, detail="Тариф не изменён")
+
+    if payload.password is not None:
+        changed = auth.reset_user_password(
+            user_id, payload.password, actor_id=admin["id"]
+        )
+        if changed is None:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+        result["password_reset"] = True
+
+    fresh = auth.get_user(user_id)
+    if fresh is not None:
+        fresh.update({k: v for k, v in result.items() if k == "password_reset"})
+        return fresh
+    return result
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, admin=Depends(current_admin)):
+    target = auth.get_user(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if target["id"] == admin["id"]:
+        raise HTTPException(status_code=400, detail="Нельзя удалить свою учётную запись")
+    if target["role"] == "admin" and auth.count_admins() <= 1:
+        raise HTTPException(
+            status_code=400, detail="В системе должен остаться администратор"
+        )
+    auth.delete_user(user_id, actor_id=admin["id"])
+    return {"status": "deleted", "id": user_id}
+
+
+class RepoAccessGrant(BaseModel):
+    user_id: int
+
+
+@app.get("/api/admin/repos")
+def admin_list_repos(_admin=Depends(current_admin)):
+    """Репозитории и списки тех, у кого есть к ним доступ."""
+    projects = auth.list_all_projects()
+    for project in projects:
+        project["access"] = auth.list_repo_access(project["project_key"])
+    return {"projects": projects}
+
+
+@app.post("/api/admin/repos/{project_key}/access")
+def admin_grant_repo_access(
+    project_key: str, payload: RepoAccessGrant, admin=Depends(current_admin)
+):
+    """Даёт пользователю доступ к репозиторию."""
+    if auth.get_project(project_key) is None:
+        raise HTTPException(status_code=404, detail="Репозиторий не найден")
+    target = auth.get_user(payload.user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if target.get("role") == "admin":
+        raise HTTPException(status_code=400, detail="У администратора уже есть доступ")
+    if not auth.grant_repo_access(project_key, payload.user_id, actor_id=admin["id"]):
+        raise HTTPException(status_code=400, detail="У пользователя нет подписки")
+    return {
+        "project_key": project_key,
+        "access": auth.list_repo_access(project_key),
+    }
+
+
+@app.delete("/api/admin/repos/{project_key}/access/{user_id}")
+def admin_revoke_repo_access(
+    project_key: str, user_id: int, admin=Depends(current_admin)
+):
+    """Забирает доступ пользователя к репозиторию."""
+    if auth.get_project(project_key) is None:
+        raise HTTPException(status_code=404, detail="Репозиторий не найден")
+    if not auth.revoke_repo_access(project_key, user_id, actor_id=admin["id"]):
+        raise HTTPException(status_code=404, detail="Доступ не найден")
+    return {
+        "project_key": project_key,
+        "access": auth.list_repo_access(project_key),
+    }
+
+
 @app.get("/api/projects")
-def list_projects(_user=Depends(current_user)):
-    """Все ранее проверенные проекты, а не только последний."""
-    return build_projects_list()
+def list_projects(user=Depends(current_user)):
+    """Ранее проверенные проекты: пользователь видит только свои и выданные ему."""
+    items = build_projects_list()
+    admin = user.get("role") == "admin"
+    owned = set()
+    if not admin:
+        allowed = auth.accessible_project_keys(user["id"])
+        items = [item for item in items if item.get("project_key") in allowed]
+        owned = auth.owned_project_keys(user["id"])
+    for item in items:
+        item["can_delete"] = admin or item.get("project_key") in owned
+    return items
 
 
 @app.delete("/api/projects/{project_key}")
-def delete_project(project_key: str, _user=Depends(current_user)):
+def delete_project(project_key: str, user=Depends(current_user)):
     """Удаляет проект из истории проверок вместе с сохранёнными отчётами."""
     if "/" in project_key or "\\" in project_key or not is_known_project_key(project_key):
         raise HTTPException(status_code=404, detail="Проект не найден в истории")
+    require_project_access(user, project_key)
+    if user.get("role") != "admin" and not auth.user_scanned_project(
+        user["id"], project_key
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Удалить проект может только его подписка или администратор",
+        )
+
+    entry = auth.get_project(project_key)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Проект не найден в истории")
 
     with _lock:
-        entries = read_projects_index()
-        entry = next((item for item in entries if item.get("project_key") == project_key), None)
-        directory_name = (entry or {}).get("directory") or safe_dir_name(project_key)
-        directory = (PROJECTS_DIR / directory_name).resolve()
-
-        # Ничего не удаляем за пределами data/projects.
-        if directory.parent != PROJECTS_DIR.resolve() or directory_name in ("", ".", ".."):
-            raise HTTPException(status_code=400, detail="Некорректная папка проекта")
-
-        if entry is None and not directory.is_dir():
-            raise HTTPException(status_code=404, detail="Проект не найден в истории")
-
-        if directory.is_dir():
-            shutil.rmtree(directory)
-
         # Скачанный код проекта тоже больше не нужен.
         workspace_dir = workspace_dir_for_project(entry, project_key)
         if workspace_dir is not None and workspace_dir.is_dir():
             shutil.rmtree(workspace_dir)
 
-        if entry is not None:
-            PROJECTS_INDEX_PATH.write_text(
-                json.dumps(
-                    [item for item in entries if item.get("project_key") != project_key],
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+        # Файлы отчётов и места по тарифу удаляются каскадом.
+        auth.delete_project_entry(project_key)
 
         # Полное удаление: проект убирается и из SonarQube, а не только из
         # списка. Если SonarQube недоступен, ключ временно скрывается —
@@ -1077,34 +1248,61 @@ def delete_project(project_key: str, _user=Depends(current_user)):
         else:
             unhide_project(project_key)
 
-        # Убираем последнюю проверку из корня data/, иначе дашборд продолжает
-        # показывать удалённый проект, когда история пуста.
-        sync_latest_result()
-
+    # Место по тарифу освобождается: можно проверить другой репозиторий.
+    auth.release_project_repos(project_key)
     return {"status": "deleted", "project_key": project_key, "sonarqube": sonar_state}
 
 
 @app.post("/api/projects/{project_key}/data")
-def prepare_project_data(project_key: str, _user=Depends(current_user)):
+def prepare_project_data(project_key: str, user=Depends(current_user)):
     """Догружает данные SonarQube для проекта, у которого нет сохранённого отчёта."""
-    directory = PROJECTS_DIR / safe_dir_name(project_key)
-    sonar_file = directory / "sonar_full_data.json"
+    require_project_access(user, project_key)
+    project = auth.get_project(project_key)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Проект не найден в истории")
 
-    if not sonar_file.is_file():
+    if auth.get_project_file(project_key, "sonar_full_data.json") is None:
         sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
         sonar_token = pipeline.read_setting("SONAR_TOKEN")
         if not sonar_token:
             raise HTTPException(status_code=503, detail="Не задан SONAR_TOKEN в .env")
+        tmp_path = pipeline.DATA_DIR / f".prepare-{uuid.uuid4().hex}.json"
         try:
-            pipeline.collect_sonar_data(project_key, sonar_url, sonar_token, output_path=sonar_file)
+            pipeline.collect_sonar_data(
+                project_key, sonar_url, sonar_token, output_path=tmp_path
+            )
+            auth.save_project_file(
+                project_key, "sonar_full_data.json", tmp_path.read_text(encoding="utf-8")
+            )
         except pipeline.PipelineError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
 
     return {
         "project_key": project_key,
-        "directory": directory.name,
-        "has_report": (directory / "gigachat_explanations.txt").is_file(),
+        "directory": project.get("directory") or safe_dir_name(project_key),
+        "has_report": auth.get_project_file(project_key, "gigachat_explanations.txt") is not None,
     }
+
+
+@app.get("/api/projects/{project_key}/files/{filename}")
+def project_file(
+    project_key: str,
+    filename: str,
+    run: str | None = None,
+    user=Depends(current_user),
+):
+    """Файл отчёта проекта: отдаётся только тем, у кого есть доступ к проекту."""
+    require_project_access(user, project_key)
+    if filename not in PROJECT_DATA_FILES:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    content = auth.get_project_file(project_key, filename, run)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    media_type = "application/json" if filename.endswith(".json") else "text/plain; charset=utf-8"
+    return Response(content=content, media_type=media_type)
 
 
 def job_is_active():
@@ -1116,7 +1314,9 @@ def job_is_active():
         )
 
 
-def enqueue_check(repo_url, branch=None, git_token="", project_key=None):
+def enqueue_check(
+    repo_url, branch=None, git_token="", project_key=None, user_id=None, repo_key=None
+):
     """Запускает проверку в фоне. Возвращает задачу или None, если API занят."""
     global _active_job_id
     repo_url = (repo_url or "").strip()
@@ -1134,6 +1334,7 @@ def enqueue_check(repo_url, branch=None, git_token="", project_key=None):
         _cancel_events[job_id] = cancel_event
         _jobs[job_id] = {
             "job_id": job_id,
+            "user_id": user_id,
             "repo_url": repo_url,
             "status": "queued",
             "stage": "queued",
@@ -1148,7 +1349,10 @@ def enqueue_check(repo_url, branch=None, git_token="", project_key=None):
 
     thread = threading.Thread(
         target=run_job,
-        args=(job_id, repo_url, branch, git_token, project_key, cancel_event),
+        args=(
+            job_id, repo_url, branch, git_token, project_key, cancel_event,
+            user_id, repo_key,
+        ),
         daemon=True,
     )
     thread.start()
@@ -1158,7 +1362,7 @@ def enqueue_check(repo_url, branch=None, git_token="", project_key=None):
 
 
 @app.post("/api/check")
-def start_check(request: CheckRequest, _user=Depends(current_user)):
+def start_check(request: CheckRequest, user=Depends(current_user)):
     project_key = (request.project_key or "").strip() or None
     if project_key and not is_known_project_key(project_key):
         raise HTTPException(
@@ -1166,11 +1370,54 @@ def start_check(request: CheckRequest, _user=Depends(current_user)):
         )
 
     try:
+        _host, owner, repo = pipeline.parse_repo_url(request.repo_url)
+    except pipeline.PipelineError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    repo_key = f"{owner}/{repo}".lower()
+
+    # Доступ: чужой репозиторий можно проверить только после выдачи доступа.
+    if user.get("role") != "admin":
+        if project_key and auth.get_project(project_key) is not None:
+            require_project_access(user, project_key)
+        if auth.other_repo_owner_exists(user["id"], repo_key) and not auth.user_has_repo_access(
+            user["id"], repo_key
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Этот репозиторий уже проверяет другой пользователь. "
+                    "Попросите администратора выдать доступ."
+                ),
+            )
+
+    # Лимит тарифа: считаем разные репозитории пользователя.
+    if user.get("role") != "admin":
+        blocked = auth.user_can_scan(user["id"], repo_key)
+        if blocked:
+            if blocked.get("reason") == "limit":
+                max_repos = blocked["max_repos"]
+                word = (
+                    "репозитория"
+                    if max_repos % 10 == 1 and max_repos % 100 != 11
+                    else "репозиториев"
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Лимит тарифа {blocked['plan']}: не больше {max_repos} {word}. "
+                        "Удалите старый репозиторий, чтобы проверить новый."
+                    ),
+                )
+            raise HTTPException(status_code=403, detail=blocked.get("reason"))
+
+    try:
         job = enqueue_check(
             request.repo_url,
             branch=request.branch,
             git_token=request.git_token or "",
             project_key=project_key,
+            user_id=user["id"],
+            repo_key=repo_key,
         )
     except pipeline.PipelineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1187,27 +1434,10 @@ def start_check(request: CheckRequest, _user=Depends(current_user)):
 # Вебхуки GitHub/GitLab и проверка по расписанию (п.1 требований: SLA ≤15 мин)
 # ---------------------------------------------------------------------------
 
-def read_schedule():
-    try:
-        data = json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"enabled": False, "interval_minutes": 60, "repos": []}
-
-
-def write_schedule(data):
-    SCHEDULE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SCHEDULE_PATH.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-
 def verify_webhook(provider, request, body):
     secret = (os.environ.get("WEBHOOK_SECRET") or pipeline.read_setting("WEBHOOK_SECRET")).strip()
     if not secret:
-        return True
+        raise HTTPException(status_code=503, detail="Не задан WEBHOOK_SECRET")
     if provider == "github":
         signature = request.headers.get("x-hub-signature-256", "")
         expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
@@ -1282,36 +1512,29 @@ class SchedulePayload(BaseModel):
 
 
 @app.get("/api/schedule")
-def get_schedule(_user=Depends(current_user)):
-    return read_schedule()
+def get_schedule(_admin=Depends(current_admin)):
+    return auth.get_schedule()
 
 
 @app.put("/api/schedule")
-def put_schedule(payload: SchedulePayload, _user=Depends(current_user)):
+def put_schedule(payload: SchedulePayload, _admin=Depends(current_admin)):
     for item in payload.repos:
         try:
             pipeline.parse_repo_url(item.repo_url)
         except pipeline.PipelineError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    data = payload.model_dump()
-    previous = {
-        item.get("repo_url"): item.get("last_run")
-        for item in read_schedule().get("repos", [])
-        if isinstance(item, dict)
-    }
-    for item in data["repos"]:
-        item["last_run"] = previous.get(item["repo_url"])
-    write_schedule(data)
-    return data
+    return auth.save_schedule(payload.model_dump())
 
 
 def scheduler_loop():
+    last_cleanup = 0.0
     while not _scheduler_stop.is_set():
         try:
-            schedule = read_schedule()
+            if time.monotonic() - last_cleanup >= 3600:
+                auth.delete_expired_sessions()
+                last_cleanup = time.monotonic()
+            schedule = auth.get_schedule(include_tokens=True)
             if schedule.get("enabled"):
-                changed = False
                 default_interval = int(schedule.get("interval_minutes") or 60) * 60
                 for item in schedule.get("repos") or []:
                     if not isinstance(item, dict) or not item.get("repo_url"):
@@ -1330,18 +1553,14 @@ def scheduler_loop():
                         )
                     except pipeline.PipelineError as exc:
                         pipeline.log(f"⚠️  Расписание: {exc}")
-                        item["last_run"] = now()
-                        changed = True
+                        auth.set_schedule_last_run(item["repo_url"], now())
                         continue
                     if job is None:
                         break
-                    item["last_run"] = now()
-                    changed = True
+                    auth.set_schedule_last_run(item["repo_url"], now())
                     pipeline.log(
                         f"🕒 Плановая проверка: {item['repo_url']} (задача {job['job_id']})"
                     )
-                if changed:
-                    write_schedule(schedule)
         except Exception as exc:  # noqa: BLE001 — планировщик не должен падать
             pipeline.log(f"⚠️  Ошибка планировщика: {exc}")
         _scheduler_stop.wait(30)
@@ -1358,21 +1577,23 @@ def start_scheduler():
 
 
 @app.get("/api/check/{job_id}")
-def check_status(job_id: str, _user=Depends(current_user)):
+def check_status(job_id: str, user=Depends(current_user)):
     with _lock:
         job = _jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Задача не найдена")
+        require_job_access(job, user)
         return dict(job)
 
 
 @app.post("/api/check/{job_id}/cancel")
-def cancel_check(job_id: str, _user=Depends(current_user)):
+def cancel_check(job_id: str, user=Depends(current_user)):
     """Просит остановить проверку: результат не сохраняется, прошлый остаётся."""
     with _lock:
         job = _jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Задача не найдена")
+        require_job_access(job, user)
         if job.get("status") not in ("queued", "running", "cancelling"):
             return dict(job)
         cancel_event = _cancel_events.get(job_id)

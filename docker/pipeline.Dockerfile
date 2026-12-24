@@ -54,6 +54,7 @@ COPY main.py .
 COPY api.py .
 COPY auth.py .
 COPY priority_ml.py .
+COPY db ./db
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--help"]

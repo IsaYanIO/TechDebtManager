@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LEVELS, parseGigachatReport } from './gigachatReport';
 
 const STEPS = [
@@ -29,12 +29,14 @@ async function requestJson(url, options) {
   return data;
 }
 
-async function loadLatestSummary() {
+// Результаты отдаёт API: он проверяет доступ к репозиторию.
+async function loadLatestSummary(projectKey) {
   const stamp = Date.now();
+  const base = `/api/projects/${encodeURIComponent(projectKey)}/files`;
   const [reportResponse, sonarResponse, semgrepResponse] = await Promise.all([
-    fetch(`/data/gigachat_explanations.txt?ts=${stamp}`, { cache: 'no-store' }),
-    fetch(`/data/sonar_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
-    fetch(`/data/semgrep_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
+    fetch(`${base}/gigachat_explanations.txt?ts=${stamp}`, { cache: 'no-store' }),
+    fetch(`${base}/sonar_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
+    fetch(`${base}/semgrep_full_data.json?ts=${stamp}`, { cache: 'no-store' }),
   ]);
 
   if (!reportResponse.ok || !sonarResponse.ok) {
@@ -90,12 +92,22 @@ function typeClass(type) {
   return `type-${type.toLowerCase().replace(/[^a-z]+/g, '-')}`;
 }
 
+// Короткое имя репозитория для мини-окна: owner/repo.
+function repoLabel(url) {
+  if (!url) return '';
+  const clean = String(url).trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+  const parts = clean.split('/').filter(Boolean);
+  return parts.slice(-2).join('/') || clean;
+}
+
 export default function CheckDialog({
   open,
   onClose,
+  onReopen,
   onFinished,
   initialRepo = '',
   projectKey = null,
+  session = 0,
 }) {
   const [repoUrl, setRepoUrl] = useState('');
   const [branch, setBranch] = useState('');
@@ -107,6 +119,11 @@ export default function CheckDialog({
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  // Окно свёрнуто в мини-панель сканирования, а проверка идёт на фоне.
+  const [minimized, setMinimized] = useState(false);
+  // Номер сессии открытия, при котором окно вернули из мини-панели:
+  // в этом случае форму и задачу не сбрасываем.
+  const restoringSessionRef = useRef(null);
 
   const running = job?.status === 'queued' || job?.status === 'running';
   const cancelPending = cancelling || job?.status === 'cancelling';
@@ -114,10 +131,18 @@ export default function CheckDialog({
   const cancelled = job?.status === 'cancelled';
   const jobId = job?.job_id;
 
-  // Открытие диалога всегда начинается с чистой формы: для обычной проверки —
+  // Открытие диалога начинается с чистой формы: для обычной проверки —
   // пустой, для повторной — с подставленной ссылкой на репозиторий из истории.
+  // Возврат из мини-панели сохраняет текущую задачу и её прогресс.
   useEffect(() => {
     if (!open) return;
+
+    if (restoringSessionRef.current === session) {
+      restoringSessionRef.current = null;
+      return;
+    }
+    restoringSessionRef.current = null;
+    setMinimized(false);
 
     setRepoUrl(initialRepo || '');
     setBranch('');
@@ -128,13 +153,42 @@ export default function CheckDialog({
     setError('');
     setCancelling(false);
     setElapsed(0);
-  }, [open, initialRepo]);
+  }, [open, initialRepo, session]);
+
+  // Закрытие во время проверки сворачивает окно в мини-панель.
+  function handleDismiss() {
+    if (polling) {
+      restoringSessionRef.current = session;
+      setMinimized(true);
+      onClose();
+      return;
+    }
+    setMinimized(false);
+    onClose();
+  }
+
+  function handleReopen() {
+    restoringSessionRef.current = session;
+    setMinimized(false);
+    onReopen?.();
+  }
+
+  // Если проверка завершилась или упала, пока окно свёрнуто, показываем итог.
+  useEffect(() => {
+    if (!minimized || !job || polling) return;
+    restoringSessionRef.current = session;
+    setMinimized(false);
+    onReopen?.();
+  }, [minimized, job, polling, session, onReopen]);
+
+  const dismissRef = useRef(handleDismiss);
+  dismissRef.current = handleDismiss;
 
   useEffect(() => {
     if (!open) return undefined;
 
     const onKeyDown = (event) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') dismissRef.current();
     };
     const previousOverflow = document.body.style.overflow;
 
@@ -145,7 +199,7 @@ export default function CheckDialog({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!running) return undefined;
@@ -177,11 +231,13 @@ export default function CheckDialog({
     return () => clearInterval(timer);
   }, [jobId, polling]);
 
+  const resultProjectKey = job?.result?.project_key ?? null;
+
   useEffect(() => {
-    if (job?.status !== 'done') return undefined;
+    if (job?.status !== 'done' || !resultProjectKey) return undefined;
 
     let active = true;
-    loadLatestSummary()
+    loadLatestSummary(resultProjectKey)
       .then(({ report, sonar }) => {
         if (!active) return;
         setSummary({ report, sonar });
@@ -194,7 +250,7 @@ export default function CheckDialog({
     return () => {
       active = false;
     };
-  }, [job?.status, onFinished]);
+  }, [job?.status, resultProjectKey, onFinished]);
 
   // Пока ветку не меняли вручную, в поле показывается ветка из ссылки.
   const branchValue = branchTouched ? branch : branchFromUrl(repoUrl);
@@ -282,10 +338,29 @@ export default function CheckDialog({
   const topFindings = summary ? summary.report.findings.slice(0, 3) : [];
 
   return (
+    <>
+      {minimized && !open && polling && (
+        <button
+          type="button"
+          className="mini-scan"
+          onClick={handleReopen}
+          aria-label="Открыть окно проверки"
+        >
+          <span className="mini-scan-visual" aria-hidden="true">
+            <span className="mini-scan-ring" />
+          </span>
+          <span className="mini-scan-text">
+            <span className="mini-scan-title">Идёт проверка</span>
+            <span className="mini-scan-repo">{repoLabel(job.repo_url) || 'репозиторий'}</span>
+            <span className="mini-scan-message">{job.message}</span>
+          </span>
+          <span className="mini-scan-time">{elapsed} с</span>
+        </button>
+      )}
     <div
       className={`overlay ${open ? 'open' : ''}`}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) handleDismiss();
       }}
     >
       <section className="check-dialog" role="dialog" aria-modal="true" aria-labelledby="check-title">
@@ -296,7 +371,7 @@ export default function CheckDialog({
             </p>
             <h2 id="check-title">Репозиторий под контролем</h2>
           </div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть">
+          <button className="icon-button" type="button" onClick={handleDismiss} aria-label="Закрыть">
             ×
           </button>
         </header>
@@ -535,5 +610,6 @@ export default function CheckDialog({
         )}
       </section>
     </div>
+    </>
   );
 }

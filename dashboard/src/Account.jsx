@@ -82,6 +82,26 @@ export default function Account({ user, onBack, onLogout }) {
         </p>
 
         <div className="theme-block">
+          <p className="theme-title">Тариф</p>
+          {user.role === 'admin' ? (
+            <p className="account-sub">
+              Администратор — без тарифа, ограничений на число репозиториев нет.
+            </p>
+          ) : user.plan ? (
+            <p className="account-sub">
+              <b>{user.plan.title}</b>: не больше {user.plan.max_repos}{' '}
+              {user.plan.max_repos === 1 ? 'репозитория' : 'репозиториев'}.
+              Просканировано: {user.used_repos ?? 0} из {user.plan.max_repos}.
+              Цена: {user.plan.price_rub > 0 ? `${user.plan.price_rub} ₽/мес.` : 'бесплатно'}.
+              Чтобы проверить новый репозиторий при заполненном лимите, удалите
+              старый проект.
+            </p>
+          ) : (
+            <p className="account-sub">Тариф не назначен.</p>
+          )}
+        </div>
+
+        <div className="theme-block">
           <p className="theme-title">Тема сайта</p>
           <div className="theme-switch" role="group" aria-label="Тема сайта">
             {THEMES.map((item) => (

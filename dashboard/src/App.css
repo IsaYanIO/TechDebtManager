@@ -1225,10 +1225,152 @@
   }
 }
 
+/* Мини-панель сканирования: окно проверки свёрнуто, процесс идёт на фоне. */
+.mini-scan {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(340px, calc(100vw - 32px));
+  padding: 12px 14px;
+  overflow: hidden;
+  isolation: isolate;
+  font: inherit;
+  text-align: left;
+  color: #ddd8ff;
+  cursor: pointer;
+  background:
+    radial-gradient(circle at 100% 0, rgba(124, 92, 255, 0.34), transparent 60%),
+    linear-gradient(158deg, #191330 0%, #100c22 70%);
+  border: 1px solid rgba(145, 116, 255, 0.45);
+  border-radius: 16px;
+  box-shadow:
+    inset 0 0 36px rgba(109, 40, 217, 0.22),
+    0 18px 40px -22px rgba(23, 17, 51, 0.95);
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.mini-scan:hover {
+  transform: translateY(-2px);
+  border-color: rgba(167, 139, 250, 0.8);
+}
+
+.mini-scan:focus-visible {
+  outline: 2px solid #a78bfa;
+  outline-offset: 2px;
+}
+
+.mini-scan::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    linear-gradient(rgba(160, 134, 255, 0.1) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(160, 134, 255, 0.1) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.mini-scan::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 55%;
+  background: linear-gradient(
+    180deg,
+    rgba(139, 92, 246, 0) 0%,
+    rgba(139, 92, 246, 0.16) 70%,
+    rgba(167, 139, 250, 0.45) 100%
+  );
+  border-bottom: 2px solid rgba(167, 139, 250, 0.8);
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.6);
+  animation: scan-sweep 2.2s linear infinite;
+  pointer-events: none;
+}
+
+.mini-scan-visual {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 12px;
+  background: rgba(148, 122, 255, 0.14);
+  border: 1px solid rgba(148, 122, 255, 0.4);
+}
+
+.mini-scan-ring {
+  width: 18px;
+  height: 18px;
+  border: 2px solid rgba(167, 139, 250, 0.25);
+  border-top-color: #a78bfa;
+  border-right-color: #8b5cf6;
+  border-radius: 50%;
+  box-shadow: 0 0 12px rgba(139, 92, 246, 0.55);
+  animation: spin 0.8s linear infinite;
+}
+
+.mini-scan-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mini-scan-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #b9a9f7;
+}
+
+.mini-scan-repo {
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 13px;
+  color: #f2eeff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-scan-message {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: #9d95c9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-scan-time {
+  flex: none;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #cfc8ef;
+}
+
+@media (max-width: 720px) {
+  .mini-scan {
+    right: 12px;
+    bottom: 12px;
+    left: 12px;
+    width: auto;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .step-spinner,
   .loader-ring,
   .check-progress::after,
+  .mini-scan::after,
+  .mini-scan-ring,
   .step.active .step-dot {
     animation: none;
   }
@@ -2170,4 +2312,239 @@
 
 .run-tab.active b {
   color: var(--accent);
+}
+
+/* ---------- Панель администратора ---------- */
+
+.admin-card {
+  max-width: 1120px;
+}
+
+.admin-create {
+  margin-bottom: 22px;
+}
+
+.admin-create-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1.2fr auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.admin-create-row .account-field {
+  margin: 0;
+}
+
+.admin-create-row .account-submit {
+  height: 42px;
+  padding: 0 20px;
+  white-space: nowrap;
+}
+
+.admin-card select {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.admin-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.admin-row {
+  display: grid;
+  grid-template-columns: 1.2fr 0.9fr 1.2fr 0.8fr 0.4fr 1.4fr;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.admin-plan-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.admin-no-plan,
+.admin-usage {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.admin-plans {
+  margin-top: 26px;
+}
+
+.admin-plans-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.admin-plan-row {
+  display: grid;
+  grid-template-columns: 0.8fr 1.2fr 1fr 1.8fr;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.admin-plan-head {
+  border: none;
+  background: transparent;
+  padding-top: 0;
+  padding-bottom: 0;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.admin-row-head {
+  border: none;
+  background: transparent;
+  padding-top: 0;
+  padding-bottom: 0;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.admin-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-name .user-avatar {
+  width: 28px;
+  height: 28px;
+  font-size: 12px;
+  flex: none;
+}
+
+.admin-self {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-actions .ghost-button {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.admin-hint {
+  margin: 18px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+@media (max-width: 780px) {
+  .admin-create-row {
+    grid-template-columns: 1fr;
+  }
+
+  .admin-row-head {
+    display: none;
+  }
+
+  .admin-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .admin-plan-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .admin-plan-head {
+    display: none;
+  }
+
+  .admin-row > :first-child,
+  .admin-actions {
+    grid-column: 1 / -1;
+  }
+}
+
+.repo-access-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.repo-access {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.repo-access-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.repo-access-users {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.repo-access-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 13px;
+}
+
+.repo-access-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.repo-access-remove:hover:not(:disabled) {
+  color: #c0392b;
 }

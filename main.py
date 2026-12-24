@@ -23,6 +23,8 @@
 """
 
 import argparse
+import base64
+import ipaddress
 import json
 import os
 import re
@@ -233,6 +235,25 @@ def normalize_repo_url(repo_url):
     return cleaned.rstrip("/")
 
 
+def _allow_private_repos():
+    return read_setting("ALLOW_PRIVATE_REPOS").lower() in ("1", "true", "yes", "on")
+
+
+def _host_is_private(host):
+    """Внутренний ли адрес у хоста: localhost, частные и служебные IP."""
+    hostname = host.split(":")[0].strip("[]").lower()
+    if not hostname:
+        return True
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        # Имя без точки — внутреннее имя локальной сети.
+        return "." not in hostname
+    return not address.is_global or address.is_multicast or address.is_reserved
+
+
 def parse_repo_url(repo_url):
     cleaned = normalize_repo_url(repo_url)
     if cleaned.endswith(".git"):
@@ -244,9 +265,23 @@ def parse_repo_url(repo_url):
             f"Некорректная ссылка на репозиторий: {repo_url!r}. "
             "Ожидается https://github.com/owner/repo или https://gitlab.com/owner/repo"
         )
+    if parsed.username or parsed.password:
+        raise PipelineError(
+            "Не указывайте логин и пароль в ссылке — используйте поле токена."
+        )
 
     host = parsed.netloc.lower()
+    if _host_is_private(host) and not _allow_private_repos():
+        raise PipelineError(
+            "Ссылки на внутренние адреса запрещены. "
+            "Разрешите их переменной ALLOW_PRIVATE_REPOS=1."
+        )
     parts = [part for part in parsed.path.split("/") if part]
+    for part in parts:
+        if part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+            raise PipelineError(
+                f"Недопустимый путь в ссылке на репозиторий: {repo_url!r}"
+            )
     # GitLab добавляет к ссылкам на файлы и ветки раздел /-/... — отрезаем его.
     if "-" in parts:
         parts = parts[: parts.index("-")]
@@ -286,6 +321,13 @@ def clone_repository(
     _check_cancel(cancel_event)
     host, owner, repo = parse_repo_url(repo_url)
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+
+    if branch and (
+        branch.startswith("-")
+        or ".." in branch
+        or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch)
+    ):
+        raise PipelineError(f"Некорректное имя ветки: {branch!r}")
 
     dest = (
         Path(destination).expanduser().resolve()
@@ -328,19 +370,23 @@ def git_clone(host, owner, repo, dest, token, branch, cancel_event=None):
     if not git:
         return False
 
-    if token:
-        user = "oauth2" if "gitlab" in host else "x-access-token"
-        clone_url = f"https://{user}:{quote(token, safe='')}@{host}/{owner}/{repo}.git"
-    else:
-        clone_url = f"https://{host}/{owner}/{repo}.git"
+    clone_url = f"https://{host}/{owner}/{repo}.git"
 
-    command = [git, "clone", "--depth", "1", "--quiet"]
+    command = [git, "clone", "--depth", "1", "--quiet", "--no-tags"]
     if branch:
         command += ["--branch", branch]
     command += [clone_url, str(dest)]
 
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"  # не зависать на запросе пароля
+    if token:
+        # Токен передаётся через окружение git (extraheader), а не в адресе
+        # и не в аргументах: он не попадёт в лог и список процессов.
+        user = "oauth2" if "gitlab" in host else "x-access-token"
+        basic = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+        environment["GIT_CONFIG_COUNT"] = "1"
+        environment["GIT_CONFIG_KEY_0"] = f"http.https://{host}/.extraheader"
+        environment["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {basic}"
 
     try:
         result = run_process(
@@ -764,9 +810,13 @@ def extract_tar(archive_path, dest):
                 if not name.startswith(f"{root}/"):
                     continue
                 name = name[len(root) + 1:]
-            if name:
-                member.name = name
-                prepared.append(member)
+            if not name or name.startswith("/") or ".." in Path(name).parts:
+                continue
+            if member.issym() or member.islnk():
+                # Ссылки в архиве не создаём: они могут вывести за пределы папки.
+                continue
+            member.name = name
+            prepared.append(member)
         try:
             archive.extractall(dest, members=prepared, filter="data")
         except TypeError:  # Python < 3.12
@@ -774,6 +824,7 @@ def extract_tar(archive_path, dest):
 
 
 def extract_zip(archive_path, dest):
+    dest_root = Path(dest).resolve()
     with zipfile.ZipFile(archive_path) as archive:
         root = drop_archive_root(archive.namelist())
         for info in archive.infolist():
@@ -786,7 +837,10 @@ def extract_zip(archive_path, dest):
                 name = name[len(root) + 1:]
             if not name or name.endswith("/"):
                 continue
-            target = dest / name
+            target = (dest_root / name).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                # Запись за пределы папки назначения запрещена.
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info) as source, target.open("wb") as handle:
                 shutil.copyfileobj(source, handle)
@@ -936,6 +990,7 @@ def write_empty_sonar_data(
     branch=None,
     token="",
     repo_metrics=None,
+    profile=None,
 ):
     """Сохраняет пустой отчёт SonarQube, если он не смог разобрать стек.
 
@@ -944,7 +999,8 @@ def write_empty_sonar_data(
     """
     if repo_metrics is None and repo_url:
         repo_metrics = collect_repo_metrics(repo_url, branch, token)
-    profile = detect_project_profile(source) if source else {}
+    if profile is None:
+        profile = detect_project_profile(source) if source else {}
     payload = {
         "project_key": project_key,
         "sonar_url": sonar_url,
@@ -1556,11 +1612,12 @@ def run_dotnet_scanner(
     if not targets:
         return None
 
+    dotnet_env = os.environ.copy()
+    dotnet_env["SONAR_TOKEN"] = sonar_token
     common = [
         f"/k:{project_key}",
         f"/n:{project_key}",
         f"/d:sonar.host.url={sonar_url}",
-        f"/d:sonar.token={sonar_token}",
         "/d:sonar.scm.disabled=true",
         "/d:sonar.sourceEncoding=UTF-8",
         # Предупреждения компилятора (CS8618, CA1822 и т.п.) — не технический долг:
@@ -1588,7 +1645,7 @@ def run_dotnet_scanner(
         commands = [
             ("begin", ["dotnet", "sonarscanner", "begin", *common]),
             ("build", build_command),
-            ("end", ["dotnet", "sonarscanner", "end", f"/d:sonar.token={sonar_token}"]),
+            ("end", ["dotnet", "sonarscanner", "end"]),
         ]
 
         begun = False
@@ -1601,6 +1658,7 @@ def run_dotnet_scanner(
                 cancel_event=cancel_event,
                 cwd=str(source),
                 check=False,
+                env=dotnet_env,
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1628,7 +1686,9 @@ def run_dotnet_scanner(
     return last_result
 
 
-def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=None):
+def run_sonar_scanner(
+    source, project_key, sonar_url, sonar_token, cancel_event=None, profile=None
+):
     """Анализирует проект: .NET — через Scanner for MSBuild, остальное — sonar-scanner."""
     _check_cancel(cancel_event)
     source = Path(source).resolve()
@@ -1637,7 +1697,8 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=
     work_dir = sonar_working_directory(project_key)
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    profile = detect_project_profile(source)
+    if profile is None:
+        profile = detect_project_profile(source)
     log(f"🧩 Тип проекта: {sonar_profile_summary(profile)}")
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
@@ -1670,7 +1731,6 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=
 
         parameters = [
             f"-Dsonar.host.url={sonar_url}",
-            f"-Dsonar.token={sonar_token}",
             f"-Dsonar.projectKey={project_key}",
             f"-Dsonar.projectName={project_key}",
             "-Dsonar.sources=.",
@@ -1691,11 +1751,14 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=
         scanner = shutil.which("sonar-scanner")
         if scanner:
             log("🧪 Запуск sonar-scanner...")
+            scanner_env = os.environ.copy()
+            scanner_env["SONAR_TOKEN"] = sonar_token
             result = run_process(
                 [scanner, *parameters],
                 cancel_event=cancel_event,
                 cwd=str(source),
                 check=False,
+                env=scanner_env,
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1751,8 +1814,156 @@ def run_sonar_scanner(source, project_key, sonar_url, sonar_token, cancel_event=
     return task_id
 
 
+def analyze_source(
+    source,
+    project_key,
+    sonar_url,
+    sonar_token,
+    cancel_event=None,
+    profile=None,
+    repo_url="",
+    branch=None,
+    token="",
+    sonar_timeout=DEFAULT_TIMEOUT,
+    semgrep_timeout=DEFAULT_TIMEOUT,
+    skip_scan=False,
+    notify=None,
+):
+    """SonarQube и Semgrep за один проход: Semgrep идёт, пока SonarQube считает отчёт.
+
+    Возвращает словарь: payload (общий отчёт), sonar_error, semgrep_error, profile.
+    Ошибка одного инструмента не прерывает проверку — её берёт на себя другой.
+    """
+    source = Path(source)
+    if profile is None:
+        profile = detect_project_profile(source)
+
+    def stage(code, message):
+        if notify is not None:
+            notify(code, message)
+
+    stage(
+        "scanning",
+        f"Тип проекта: {sonar_profile_summary(profile)}. "
+        "SonarQube проверяет код: запускаю sonar-scanner и Semgrep",
+    )
+
+    semgrep_state = {}
+
+    def semgrep_worker():
+        try:
+            run_semgrep(
+                source,
+                project_key=project_key,
+                timeout=semgrep_timeout,
+                cancel_event=cancel_event,
+                profile=profile,
+            )
+        except JobCancelled as exc:
+            semgrep_state["cancelled"] = exc
+        except PipelineError as exc:
+            semgrep_state["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 — Semgrep не должен валить проверку
+            semgrep_state["error"] = f"{type(exc).__name__}: {exc}"
+
+    semgrep_thread = threading.Thread(target=semgrep_worker, daemon=True)
+    semgrep_thread.start()
+
+    sonar_error = None
+    if not skip_scan:
+        try:
+            task_id = run_sonar_scanner(
+                source,
+                project_key,
+                sonar_url,
+                sonar_token,
+                cancel_event=cancel_event,
+                profile=profile,
+            )
+            stage("collecting", "Собираю метрики SonarQube")
+            wait_for_computation(
+                project_key,
+                sonar_url,
+                sonar_token,
+                sonar_timeout,
+                task_id,
+                cancel_event=cancel_event,
+            )
+        except JobCancelled:
+            raise
+        except PipelineError as exc:
+            # Открытая SonarQube не разбирает часть стеков (Swift, Dart, C/C++ и др.).
+            # Не прерываем проверку: Semgrep проверит проект сам.
+            sonar_error = str(exc)
+            log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
+
+    common = {
+        "source": source,
+        "repo_url": repo_url or "",
+        "branch": branch,
+        "token": token or "",
+    }
+    payload = None
+    if sonar_error is None:
+        try:
+            payload = collect_sonar_data(
+                project_key, sonar_url, sonar_token, **common
+            )
+        except JobCancelled:
+            raise
+        except PipelineError as exc:
+            sonar_error = str(exc)
+            log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
+    if payload is None:
+        payload = write_empty_sonar_data(
+            project_key,
+            sonar_url,
+            sonar_error or "данные недоступны",
+            profile=profile,
+            **common,
+        )
+
+    semgrep_thread.join()
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled("Проверка отменена")
+    if "cancelled" in semgrep_state:
+        raise semgrep_state["cancelled"]
+
+    semgrep_error = semgrep_state.get("error")
+    if semgrep_error:
+        log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
+        _remove_file(SEMGREP_DATA_PATH)
+    else:
+        stage(
+            "semgrep",
+            f"Тип проекта: {semgrep_profile_summary(profile)}. "
+            "Semgrep проверил безопасность кода",
+        )
+        try:
+            merged = merge_semgrep_into_sonar_data(project_key)
+            if merged is not None:
+                payload = merged
+        except PipelineError as exc:
+            semgrep_error = str(exc)
+            log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
+            _remove_file(SEMGREP_DATA_PATH)
+
+    return {
+        "payload": payload,
+        "sonar_error": sonar_error,
+        "semgrep_error": semgrep_error,
+        "profile": profile,
+    }
+
+
+def cleanup_stage_files():
+    """Удаляет рабочие файлы этапов после сохранения отчёта в базу."""
+    for path in (SONAR_DATA_PATH, SEMGREP_DATA_PATH, GIGACHAT_REPORT_PATH, ROADMAP_PATH):
+        _remove_file(path)
+
+
 def process_with_sonar(args, source):
-    """Полный цикл SonarQube: (запуск сервера) -> скан -> сбор данных."""
+    """Полный цикл SonarQube и Semgrep: (запуск сервера) -> скан -> сбор данных."""
     sonar_url = args.sonar_url.rstrip("/")
 
     if args.start_sonarqube:
@@ -1764,51 +1975,18 @@ def process_with_sonar(args, source):
             "Запустите: docker compose up -d sonarqube"
         )
 
-    sonar_error = None
-    if not args.skip_scan:
-        try:
-            task_id = run_sonar_scanner(source, args.project_key, sonar_url, args.sonar_token)
-            wait_for_computation(
-                args.project_key, sonar_url, args.sonar_token, args.scan_timeout, task_id
-            )
-        except PipelineError as exc:
-            # Открытая SonarQube не разбирает часть стеков (Swift, Dart, C/C++ и др.).
-            # Не прерываем проверку: Semgrep проверит проект сам.
-            sonar_error = str(exc)
-            log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
-
-    common = {
-        "source": source,
-        "repo_url": getattr(args, "repo", "") or "",
-        "branch": getattr(args, "branch", None),
-        "token": getattr(args, "git_token", "") or "",
-    }
-    if sonar_error:
-        payload = write_empty_sonar_data(
-            args.project_key, sonar_url, sonar_error, **common
-        )
-    else:
-        try:
-            payload = collect_sonar_data(
-                args.project_key, sonar_url, args.sonar_token, **common
-            )
-        except PipelineError as exc:
-            sonar_error = str(exc)
-            log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
-            payload = write_empty_sonar_data(
-                args.project_key, sonar_url, sonar_error, **common
-            )
-
-    try:
-        run_semgrep(source, project_key=args.project_key)
-        merged = merge_semgrep_into_sonar_data(args.project_key)
-        if merged is not None:
-            payload = merged
-    except PipelineError as exc:
-        log(f"⚠️  Semgrep не выполнен: {exc}")
-        _remove_file(SEMGREP_DATA_PATH)
-
-    return payload
+    result = analyze_source(
+        source,
+        args.project_key,
+        sonar_url,
+        args.sonar_token,
+        repo_url=getattr(args, "repo", "") or "",
+        branch=getattr(args, "branch", None),
+        token=getattr(args, "git_token", "") or "",
+        sonar_timeout=args.scan_timeout,
+        skip_scan=args.skip_scan,
+    )
+    return result["payload"]
 
 
 # ---------------------------------------------------------------------------
@@ -1908,6 +2086,7 @@ def run_semgrep(
     config=None,
     timeout=DEFAULT_TIMEOUT,
     cancel_event=None,
+    profile=None,
 ):
     """Запускает Semgrep CE и сохраняет нормализованный JSON-отчёт.
 
@@ -1918,7 +2097,9 @@ def run_semgrep(
     source = Path(source).resolve()
     if not source.is_dir():
         raise PipelineError(f"Папка с кодом не найдена: {source}")
-    log(f"🧩 Тип проекта: {semgrep_profile_summary(detect_project_profile(source))}")
+    if profile is None:
+        profile = detect_project_profile(source)
+    log(f"🧩 Тип проекта: {semgrep_profile_summary(profile)}")
 
     config = str(config or semgrep_config_path())
     semgrep = shutil.which("semgrep")
@@ -2249,8 +2430,21 @@ def build_analysis_prompt(data, prioritization=None):
 Значения ТИП, файл и строку бери ровно такими, как в списке проблем."""
 
 
+_gigachat_lock = threading.Lock()
+
+
 def ask_gigachat(prompt, credentials, model, attempts=3, timeout=None, cancel_event=None):
     """Запрос к GigaChat с длинным таймаутом и повторами.
+
+    GigaChat не разрешает несколько одновременных запросов с одним ключом
+    (отвечает 429), поэтому запросы идут строго по очереди.
+    """
+    with _gigachat_lock:
+        return _ask_gigachat(prompt, credentials, model, attempts, timeout, cancel_event)
+
+
+def _ask_gigachat(prompt, credentials, model, attempts=3, timeout=None, cancel_event=None):
+    """Один запрос к GigaChat с повторами (вызывается под _gigachat_lock).
 
     SDK по умолчанию ждёт ответ 30 секунд, а разбор большого отчёта GigaChat
     генерирует дольше — httpx падал с "The read operation timed out".
@@ -2492,8 +2686,15 @@ def _translate_chunk_via_gigachat(texts, credentials, model, timeout=45):
     return translated if all(translated) else None
 
 
+_translate_lock = threading.Lock()
+
+
 def translate_texts_to_russian(texts, credentials=None, model=None):
-    """Переводит тексты анализа на русский. Ошибки перевода не валят пайплайн."""
+    """Переводит тексты анализа на русский. Ошибки перевода не валят пайплайн.
+
+    Запросы к GigaChat идут по очереди (см. ask_gigachat). Кэш на диске
+    несколько потоков пишут под блокировкой и с повторным чтением.
+    """
     credentials = (
         credentials
         if credentials is not None
@@ -2543,7 +2744,10 @@ def translate_texts_to_russian(texts, credentials=None, model=None):
                     cache_changed = True
 
     if cache_changed:
-        _save_translation_cache(cache)
+        with _translate_lock:
+            merged_cache = _load_translation_cache()
+            merged_cache.update(cache)
+            _save_translation_cache(merged_cache)
 
     for text in unique:
         result.setdefault(text, text)
