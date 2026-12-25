@@ -9,9 +9,13 @@ import {
   typeLabel,
 } from './gigachatReport';
 import CheckDialog from './CheckDialog';
+import ActionHistoryDialog from './ActionHistoryDialog';
 import Login from './Login';
 import Account from './Account';
 import Admin from './Admin';
+import Landing from './Landing';
+import HelpDialog from './HelpDialog';
+import Footer from './Footer';
 import './App.css';
 import './theme-dark.css';
 
@@ -363,6 +367,8 @@ function App() {
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
   const [checkOpen, setCheckOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [checkSession, setCheckSession] = useState(0);
   const [rescanProject, setRescanProject] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -370,12 +376,21 @@ function App() {
   const [activeDirectory, setActiveDirectory] = useState(null);
   // Выбранная проверка проекта: null — последняя, иначе id из runs/<id>/.
   const [selectedRun, setSelectedRun] = useState(null);
+  const [runSearch, setRunSearch] = useState('');
+  const [runFilter, setRunFilter] = useState('all');
   const [historyEmpty, setHistoryEmpty] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [projectActionError, setProjectActionError] = useState('');
-  const [accountOpen, setAccountOpen] = useState(false);
-  const [adminOpen, setAdminOpen] = useState(false);
+  const [view, setView] = useState('landing');
   const [menuOpen, setMenuOpen] = useState(false);
+  const goLanding = useCallback(() => {
+    setView('landing');
+    setMenuOpen(false);
+  }, []);
+  const goDashboard = useCallback(() => {
+    setView('dashboard');
+    setMenuOpen(false);
+  }, []);
   const menuRef = useRef(null);
 
   // Меню аккаунта в правом верхнем углу: закрывается по клику вне и по Escape.
@@ -498,14 +513,15 @@ function App() {
     setProjects([]);
     setActiveDirectory(null);
     setHistoryEmpty(false);
-    setAccountOpen(false);
-    setAdminOpen(false);
+    setMenuOpen(false);
+    setView('landing');
   }, []);
 
   const selectProject = useCallback(
     async (directory) => {
       const project = projects.find((item) => item.directory === directory) ?? null;
       setActiveDirectory(directory);
+      setHistoryOpen(false);
       setSelectedRun(null);
       setData(null);
       setError('');
@@ -639,25 +655,51 @@ function App() {
   }
 
   if (!user) {
-    return <Login onSuccess={setUser} />;
+    if (view === 'login') {
+      return (
+        <Login
+          onSuccess={(account) => {
+            setUser(account);
+            setView('dashboard');
+          }}
+          onBack={goLanding}
+        />
+      );
+    }
+    return <Landing user={null} onLogin={() => setView('login')} />;
   }
 
-  if (adminOpen && user.role === 'admin') {
+  if (view === 'landing') {
     return (
-      <Admin
+      <Landing
         user={user}
-        onBack={() => setAdminOpen(false)}
+        onOpenDashboard={goDashboard}
         onLogout={handleLogout}
+        onAccount={() => setView('account')}
+        onAdmin={user.role === 'admin' ? () => setView('admin') : null}
       />
     );
   }
 
-  if (accountOpen) {
+  if (view === 'admin' && user.role === 'admin') {
+    return (
+      <Admin
+        user={user}
+        onHome={goLanding}
+        onDashboard={goDashboard}
+        onAccount={() => setView('account')}
+      />
+    );
+  }
+
+  if (view === 'account') {
     return (
       <Account
         user={user}
-        onBack={() => setAccountOpen(false)}
         onLogout={handleLogout}
+        onHome={goLanding}
+        onDashboard={goDashboard}
+        onAdmin={user.role === 'admin' ? () => setView('admin') : null}
       />
     );
   }
@@ -689,6 +731,26 @@ function App() {
   const activeProject =
     projects.find((item) => item.directory === activeDirectory) ?? null;
   const projectRunsList = activeProject?.runs ?? [];
+  const runQuery = runSearch.trim().toLowerCase();
+  const filteredRuns = projectRunsList
+    .map((item, index) => ({ item, index }))
+    .filter(({ item, index }) => {
+      if (runQuery) {
+        const haystack = [
+          formatDateTime(item.scanned_at),
+          item.run,
+          item.issues,
+        ]
+          .filter((value) => value !== null && value !== undefined)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(runQuery)) return false;
+      }
+      if (runFilter === 'issues') return Number(item.issues) > 0;
+      if (runFilter === 'clean') return item.issues === 0;
+      if (runFilter === 'compared') return index > 0;
+      return true;
+    });
   const latestRun = projectRunsList[0]?.run ?? activeProject?.run ?? null;
   const activeRunId = selectedRun ?? latestRun;
   const activeRun =
@@ -720,13 +782,18 @@ function App() {
       <header className="hero">
         <div className="hero-head">
           <div className="hero-top">
-            <div className="brand">
+            <button
+              type="button"
+              className="brand brand-home"
+              onClick={goLanding}
+              title="На главную страницу"
+            >
               <span className="brand-mark">TD</span>
               <div>
                 <p className="brand-name">TechDebtManager</p>
                 <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
               </div>
-            </div>
+            </button>
 
             <div className="user-menu" ref={menuRef}>
               <button
@@ -753,7 +820,7 @@ function App() {
                       role="menuitem"
                       onClick={() => {
                         setMenuOpen(false);
-                        setAdminOpen(true);
+                        setView('admin');
                       }}
                     >
                       Пользователи
@@ -764,7 +831,7 @@ function App() {
                     role="menuitem"
                     onClick={() => {
                       setMenuOpen(false);
-                      setAccountOpen(true);
+                      setView('account');
                     }}
                   >
                     Аккаунт
@@ -852,6 +919,16 @@ function App() {
               Проверить репозиторий
             </button>
 
+            <button
+              type="button"
+              className="help-button"
+              onClick={() => setHelpOpen(true)}
+              title="Как пользоваться сканером"
+              aria-label="Как пользоваться сканером"
+            >
+              ?
+            </button>
+
             {activeProject && (
               <button
                 type="button"
@@ -859,6 +936,16 @@ function App() {
                 onClick={() => openCheck(activeProject)}
               >
                 Перепроверить
+              </button>
+            )}
+
+            {activeProject && (
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => setHistoryOpen(true)}
+              >
+                История действий
               </button>
             )}
 
@@ -929,29 +1016,57 @@ function App() {
                   </p>
                 </div>
               </div>
-              <div className="run-tabs" role="tablist">
-                {projectRunsList.map((item, index) => {
-                  const isLatest = index === 0;
-                  const active = (selectedRun ?? latestRun) === item.run;
-                  return (
-                    <button
-                      key={item.run}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      className={`run-tab${active ? ' active' : ''}`}
-                      onClick={() => selectRun(isLatest ? null : item.run)}
-                    >
-                      <b>{formatDateTime(item.scanned_at) ?? item.run}</b>
-                      <span>
-                        {isLatest ? 'последняя' : 'прошлая'}
-                        {item.issues != null ? ` · проблем: ${item.issues}` : ''}
-                        {index > 0 ? ' · есть сравнение' : ' · первая'}
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className="run-tabs-controls">
+                <input
+                  type="search"
+                  className="run-search"
+                  value={runSearch}
+                  onChange={(event) => setRunSearch(event.target.value)}
+                  placeholder="Поиск по дате или id проверки"
+                  aria-label="Поиск в истории проверок"
+                />
+                <select
+                  className="run-filter"
+                  value={runFilter}
+                  onChange={(event) => setRunFilter(event.target.value)}
+                  aria-label="Фильтр проверок"
+                >
+                  <option value="all">Все проверки</option>
+                  <option value="issues">С проблемами</option>
+                  <option value="clean">Без проблем</option>
+                  <option value="compared">Есть сравнение</option>
+                </select>
+                <span className="admin-usage admin-filter-count">
+                  показано {filteredRuns.length} из {projectRunsList.length}
+                </span>
               </div>
+              {filteredRuns.length === 0 ? (
+                <p className="empty">Проверки не найдены.</p>
+              ) : (
+                <div className="run-tabs" role="tablist">
+                  {filteredRuns.map(({ item, index }) => {
+                    const isLatest = index === 0;
+                    const active = (selectedRun ?? latestRun) === item.run;
+                    return (
+                      <button
+                        key={item.run}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={`run-tab${active ? ' active' : ''}`}
+                        onClick={() => selectRun(isLatest ? null : item.run)}
+                      >
+                        <b>{formatDateTime(item.scanned_at) ?? item.run}</b>
+                        <span>
+                          {isLatest ? 'последняя' : 'прошлая'}
+                          {item.issues != null ? ` · проблем: ${item.issues}` : ''}
+                          {index > 0 ? ' · есть сравнение' : ' · первая'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 
@@ -1326,6 +1441,8 @@ function App() {
         </>
       )}
 
+      <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
+
       <CheckDialog
         open={checkOpen}
         onClose={closeCheck}
@@ -1335,6 +1452,21 @@ function App() {
         initialRepo={rescanProject?.repo_url || ''}
         projectKey={rescanProject?.project_key || null}
       />
+
+      <ActionHistoryDialog
+        open={historyOpen}
+        projectKey={activeProject?.project_key || null}
+        projectLabel={
+          activeProject
+            ? [activeProject.repo || activeProject.project_key, activeProject.branch]
+                .filter(Boolean)
+                .join(' · ')
+            : ''
+        }
+        onClose={() => setHistoryOpen(false)}
+      />
+
+      <Footer />
     </div>
   );
 }

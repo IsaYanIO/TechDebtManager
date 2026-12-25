@@ -445,3 +445,23 @@ background: linear-gradient(135deg, #a78bfa, #7c3aed);
 transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
 }
 
+
+/* История действий репозитория в тёмной теме. */
+:root[data-theme="dark"] .action-item {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: #372c62;
+}
+
+:root[data-theme="dark"] .action-item-title {
+  color: #f3efff;
+}
+
+:root[data-theme="dark"] .action-item-actor {
+  color: #d6c8ff;
+  background: rgba(139, 92, 246, 0.2);
+}
+
+:root[data-theme="dark"] .action-item-details,
+:root[data-theme="dark"] .action-item-time {
+  color: #9d96c4;
+}

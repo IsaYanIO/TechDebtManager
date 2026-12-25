@@ -272,13 +272,13 @@ def _project_texts(projects_dir=None):
                 SELECT p.project_key AS name, r.content AS roadmap, s.content AS sonar
                 FROM projects p
                 JOIN LATERAL (
-                    SELECT run_id FROM runs WHERE project_id = p.id
+                    SELECT id AS run_pk FROM runs WHERE project_id = p.id
                     ORDER BY scanned_at DESC NULLS LAST, id DESC LIMIT 1
                 ) lr ON TRUE
-                JOIN project_files r ON r.project_id = p.id
-                    AND r.run_id = lr.run_id AND r.filename = 'roadmap.json'
-                JOIN project_files s ON s.project_id = p.id
-                    AND s.run_id = lr.run_id AND s.filename = 'sonar_full_data.json'
+                JOIN project_files r ON r.run_id = lr.run_pk
+                    AND r.filename = 'roadmap.json'
+                JOIN project_files s ON s.run_id = lr.run_pk
+                    AND s.filename = 'sonar_full_data.json'
                 ORDER BY p.project_key
                 """
             ).fetchall()

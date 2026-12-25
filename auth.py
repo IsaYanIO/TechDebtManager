@@ -14,6 +14,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
@@ -47,17 +48,20 @@ PLAN_SELECT = (
     " p.price_rub AS plan_price_rub, p.target_segment AS plan_target_segment"
 )
 PLAN_JOIN = (
-    "LEFT JOIN subscriptions su ON su.id = u.subscription_id"
-    " LEFT JOIN plans p ON p.id = su.plan_id"
+    "LEFT JOIN companies co ON co.id = u.company_id"
+    " LEFT JOIN plans p ON p.id = co.plan_id"
 )
 
-# Репозитории, которые занимают место по тарифу: место принадлежит подписке
-# и не освобождается при удалении сотрудника. Без подписки — только свои.
-USED_REPOS_SQL = (
-    "(SELECT COUNT(DISTINCT lower(p.repo)) FROM subscription_repos sr"
-    " JOIN projects p ON p.id = sr.project_id"
-    " WHERE sr.subscription_id = u.subscription_id)"
+# Занятые места по тарифу считаются один раз на компанию. Место
+# принадлежит компании и не освобождается при удалении сотрудника.
+USED_REPOS_JOIN = (
+    " LEFT JOIN ("
+    "SELECT cr.company_id, COUNT(DISTINCT lower(pr.repo)) AS used_repos"
+    " FROM company_repos cr JOIN projects pr ON pr.id = cr.project_id"
+    " GROUP BY cr.company_id"
+    ") ur ON ur.company_id = u.company_id"
 )
+USED_REPOS_SELECT = "COALESCE(ur.used_repos, 0)"
 
 _lock = threading.RLock()
 
@@ -126,7 +130,14 @@ def _user_dict(row):
         "username": row["username"],
         "role": row["role"],
     }
-    result.update(_plan_fields(row))
+    if row.get("company_name") is not None:
+        result["company"] = {
+            "id": row["company_id"],
+            "name": row["company_name"],
+        }
+    # У администратора компания есть, но тариф ему не назначается.
+    if row["role"] != "admin":
+        result.update(_plan_fields(row))
     if row.get("used_repos") is not None:
         result["used_repos"] = row["used_repos"]
     return result
@@ -157,41 +168,50 @@ def _audit(db, actor_id, action, target_type=None, target_id=None, details=None)
     )
 
 
-def _create_subscription(db, title, plan_id, owner_id):
-    """Создаёт подписку и возвращает её id."""
+def _clean_company_name(name):
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Укажите название компании")
+    if len(name) > 100:
+        raise ValueError("Название компании длиннее 100 символов")
+    return name
+
+
+def _create_company(db, name, plan_id):
+    """Создаёт компанию и возвращает её id."""
     row = db.execute(
-        "INSERT INTO subscriptions (title, plan_id, owner_id)"
-        " VALUES (%s, %s, %s) RETURNING id",
-        (title, plan_id, owner_id),
+        "INSERT INTO companies (name, plan_id)"
+        " VALUES (%s, %s) RETURNING id",
+        (_clean_company_name(name), plan_id),
     ).fetchone()
     return row["id"]
 
 
-def _ensure_subscription(db, user_id, username, plan_id):
-    """Возвращает id подписки пользователя. Создаёт личную, если её нет."""
+def _ensure_company(db, user_id, username, plan_id):
+    """Возвращает id компании пользователя. Создаёт личную, если её нет."""
     row = db.execute(
-        "SELECT subscription_id FROM users WHERE id = %s", (user_id,)
+        "SELECT company_id FROM users WHERE id = %s", (user_id,)
     ).fetchone()
     if row is None:
         return None
-    if row["subscription_id"] is not None:
-        return row["subscription_id"]
-    subscription_id = _create_subscription(db, username, plan_id, user_id)
+    if row["company_id"] is not None:
+        return row["company_id"]
+    company_id = _create_company(db, username, plan_id)
     db.execute(
-        "UPDATE users SET subscription_id = %s WHERE id = %s",
-        (subscription_id, user_id),
+        "UPDATE users SET company_id = %s WHERE id = %s",
+        (company_id, user_id),
     )
-    return subscription_id
+    return company_id
 
 
-def _remember_plan(db, subscription_id, plan_id, changed_by=None):
-    """Добавляет запись в историю тарифов подписки."""
-    if plan_id is None or subscription_id is None:
+def _remember_plan(db, company_id, plan_id, changed_by=None):
+    """Добавляет запись в историю тарифов компании."""
+    if plan_id is None or company_id is None:
         return
     db.execute(
-        "INSERT INTO subscription_plan_history"
-        " (subscription_id, plan_id, changed_by) VALUES (%s, %s, %s)",
-        (subscription_id, plan_id, changed_by),
+        "INSERT INTO company_plan_history"
+        " (company_id, plan_id, changed_by) VALUES (%s, %s, %s)",
+        (company_id, plan_id, changed_by),
     )
 
 
@@ -257,6 +277,81 @@ def count_users():
             return db.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
 
 
+def public_stats():
+    """Открытые счётчики для главной страницы: без персональных данных."""
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                "SELECT"
+                " (SELECT COUNT(*) FROM users) AS users,"
+                " (SELECT COUNT(*) FROM companies) AS companies,"
+                " (SELECT COUNT(*) FROM projects WHERE NOT hidden) AS projects,"
+                " (SELECT COUNT(*) FROM runs) AS checks,"
+                " (SELECT COALESCE(SUM(lr.issues), 0) FROM projects p"
+                "   JOIN LATERAL ("
+                "     SELECT r.issues FROM runs r WHERE r.project_id = p.id"
+                "     ORDER BY r.scanned_at DESC NULLS LAST, r.id DESC LIMIT 1"
+                "   ) lr ON TRUE WHERE NOT p.hidden) AS issues"
+            ).fetchone()
+    return {
+        key: int(row[key] or 0)
+        for key in ("users", "companies", "projects", "checks", "issues")
+    }
+
+
+def user_company(company_id):
+    """Компания пользователя и её сотрудники для страницы «Аккаунт»."""
+    if company_id is None:
+        return None
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                "SELECT c.id, c.name, p.code AS plan_code, p.title AS plan_title,"
+                " p.max_repos AS max_repos, p.price_rub AS price_rub,"
+                " p.target_segment AS target_segment"
+                " FROM companies c JOIN plans p ON p.id = c.plan_id"
+                " WHERE c.id = %s",
+                (company_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            used = db.execute(
+                "SELECT COUNT(DISTINCT lower(pr.repo)) AS used_repos"
+                " FROM company_repos cr JOIN projects pr ON pr.id = cr.project_id"
+                " WHERE cr.company_id = %s",
+                (company_id,),
+            ).fetchone()["used_repos"]
+            users = db.execute(
+                "SELECT u.id, u.username, r.code AS role, r.title AS role_title,"
+                " u.created_at"
+                " FROM users u JOIN roles r ON r.id = u.role_id"
+                " WHERE u.company_id = %s ORDER BY u.id",
+                (company_id,),
+            ).fetchall()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "plan": {
+            "code": row["plan_code"],
+            "title": row["plan_title"],
+            "max_repos": row["max_repos"],
+            "price_rub": row["price_rub"],
+            "target_segment": row["target_segment"],
+        },
+        "used_repos": used or 0,
+        "users": [
+            {
+                "id": item["id"],
+                "username": item["username"],
+                "role": item["role"],
+                "role_title": item["role_title"],
+                "created_at": item["created_at"].isoformat(timespec="seconds"),
+            }
+            for item in users
+        ],
+    }
+
+
 def list_projects(limit=50):
     """История проверок из базы: свежие первыми."""
     limit = max(1, min(int(limit), 500))
@@ -312,7 +407,7 @@ def list_project_runs(project_key, limit=50):
         with connect() as db:
             rows = db.execute(
                 "SELECT r.run_id AS run, r.scanned_at, r.duration_seconds,"
-                " r.issues, r.snapshot FROM runs r"
+                " r.issues FROM runs r"
                 " JOIN projects p ON p.id = r.project_id"
                 " WHERE p.project_key = %s"
                 " ORDER BY r.scanned_at DESC, r.id DESC LIMIT %s",
@@ -326,8 +421,6 @@ def list_project_runs(project_key, limit=50):
             "duration_seconds": row["duration_seconds"],
             "issues": row["issues"],
         }
-        if row["snapshot"] is not None:
-            item["snapshot"] = row["snapshot"]
         result.append(item)
     return result
 
@@ -358,16 +451,13 @@ def save_project_entry(entry, run=None):
             ).fetchone()
             if run is None:
                 return
-            from psycopg.types.json import Jsonb
-
             db.execute(
                 "INSERT INTO runs (project_id, run_id, scanned_at, duration_seconds,"
-                " issues, sla_met, snapshot) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " issues, sla_met) VALUES (%s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (project_id, run_id) DO UPDATE SET"
                 " scanned_at = EXCLUDED.scanned_at,"
                 " duration_seconds = EXCLUDED.duration_seconds,"
-                " issues = EXCLUDED.issues, sla_met = EXCLUDED.sla_met,"
-                " snapshot = EXCLUDED.snapshot",
+                " issues = EXCLUDED.issues, sla_met = EXCLUDED.sla_met",
                 (
                     row["id"],
                     run.get("run"),
@@ -375,9 +465,6 @@ def save_project_entry(entry, run=None):
                     run.get("duration_seconds"),
                     run.get("issues"),
                     run.get("sla_met", entry.get("sla_met")),
-                    Jsonb(run.get("snapshot"))
-                    if run.get("snapshot") is not None
-                    else None,
                 ),
             )
             # Храним последние 50 проверок проекта.
@@ -394,6 +481,81 @@ def delete_project_entry(project_key):
     with _lock:
         with connect() as db:
             db.execute("DELETE FROM projects WHERE project_key = %s", (project_key,))
+
+
+def _project_action(db, project_id, action, actor_id=None, actor_name=None,
+                    details=None):
+    """Пишет событие репозитория. Действие берётся из справочника action_types,
+    имя автора сохраняется снимком на случай удаления пользователя."""
+    row = db.execute(
+        "SELECT id FROM action_types WHERE code = %s", (action,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Неизвестное действие: {action}")
+    if actor_id is not None and actor_name is None:
+        actor = db.execute(
+            "SELECT username FROM users WHERE id = %s", (actor_id,)
+        ).fetchone()
+        actor_name = actor["username"] if actor else None
+    if actor_name is None:
+        actor_name = "Система"
+    from psycopg.types.json import Jsonb
+
+    db.execute(
+        "INSERT INTO project_actions"
+        " (project_id, action_id, actor_id, actor_name, details)"
+        " VALUES (%s, %s, %s, %s, %s)",
+        (
+            project_id,
+            row["id"],
+            actor_id,
+            actor_name,
+            Jsonb(details) if details is not None else None,
+        ),
+    )
+
+
+def record_project_action(project_key, action, actor_id=None, details=None):
+    """Добавляет действие в историю репозитория."""
+    with _lock:
+        with connect() as db:
+            project = db.execute(
+                "SELECT id FROM projects WHERE project_key = %s", (project_key,)
+            ).fetchone()
+            if project is None:
+                return False
+            _project_action(db, project["id"], action, actor_id, details=details)
+    return True
+
+
+def list_project_actions(project_key, limit=100):
+    """История действий репозитория: свежие записи первыми."""
+    limit = max(1, min(int(limit), 500))
+    with _lock:
+        with connect() as db:
+            rows = db.execute(
+                "SELECT pa.id, at.code AS action, at.title AS action_title,"
+                " COALESCE(u.username, pa.actor_name, 'Система') AS actor,"
+                " pa.details, pa.created_at"
+                " FROM project_actions pa"
+                " JOIN projects p ON p.id = pa.project_id"
+                " JOIN action_types at ON at.id = pa.action_id"
+                " LEFT JOIN users u ON u.id = pa.actor_id"
+                " WHERE p.project_key = %s"
+                " ORDER BY pa.created_at DESC, pa.id DESC LIMIT %s",
+                (project_key, limit),
+            ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "action": row["action"],
+            "action_title": row["action_title"],
+            "actor": row["actor"],
+            "details": row["details"],
+            "created_at": row["created_at"].isoformat(timespec="seconds"),
+        }
+        for row in rows
+    ]
 
 
 PROJECT_FILE_NAMES = (
@@ -413,23 +575,25 @@ def save_project_files(project_key, run_id, files):
     with _lock:
         with connect() as db:
             row = db.execute(
-                "SELECT id FROM projects WHERE project_key = %s", (project_key,)
+                "SELECT r.id AS run_pk FROM runs r"
+                " JOIN projects p ON p.id = r.project_id"
+                " WHERE p.project_key = %s AND r.run_id = %s",
+                (project_key, run_id),
             ).fetchone()
             if row is None:
                 return
-            project_id = row["id"]
+            run_pk = row["run_pk"]
             db.execute(
-                "DELETE FROM project_files WHERE project_id = %s AND run_id = %s",
-                (project_id, run_id),
+                "DELETE FROM project_files WHERE run_id = %s", (run_pk,)
             )
             for filename, content in files.items():
                 if content is None:
                     continue
                 db.execute(
                     "INSERT INTO project_files"
-                    " (project_id, run_id, filename, content, updated_at)"
-                    " VALUES (%s, %s, %s, %s, now())",
-                    (project_id, run_id, filename, content),
+                    " (run_id, filename, content, updated_at)"
+                    " VALUES (%s, %s, %s, now())",
+                    (run_pk, filename, content),
                 )
 
 
@@ -439,12 +603,12 @@ def save_project_file(project_key, filename, content):
         with connect() as db:
             db.execute(
                 "INSERT INTO project_files"
-                " (project_id, run_id, filename, content, updated_at)"
-                " SELECT r.project_id, r.run_id, %s, %s, now()"
+                " (run_id, filename, content, updated_at)"
+                " SELECT r.id, %s, %s, now()"
                 " FROM runs r JOIN projects p ON p.id = r.project_id"
                 " WHERE p.project_key = %s"
                 " ORDER BY r.scanned_at DESC NULLS LAST, r.id DESC LIMIT 1"
-                " ON CONFLICT (project_id, run_id, filename) DO UPDATE SET"
+                " ON CONFLICT (run_id, filename) DO UPDATE SET"
                 " content = EXCLUDED.content, updated_at = now()",
                 (filename, content, project_key),
             )
@@ -457,10 +621,10 @@ def get_project_file(project_key, filename, run=None):
         with connect() as db:
             row = db.execute(
                 "SELECT f.content FROM project_files f"
-                " JOIN runs r ON r.project_id = f.project_id AND r.run_id = f.run_id"
-                " JOIN projects p ON p.id = f.project_id"
+                " JOIN runs r ON r.id = f.run_id"
+                " JOIN projects p ON p.id = r.project_id"
                 " WHERE p.project_key = %s AND f.filename = %s"
-                " AND (%s::text IS NULL OR f.run_id = %s)"
+                " AND (%s::text IS NULL OR r.run_id = %s)"
                 " ORDER BY r.scanned_at DESC NULLS LAST, r.id DESC LIMIT 1",
                 (project_key, filename, run, run),
             ).fetchone()
@@ -473,12 +637,12 @@ def project_file_names(project_key):
         with connect() as db:
             rows = db.execute(
                 "WITH latest AS ("
-                " SELECT r.project_id, r.run_id FROM runs r"
+                " SELECT r.id AS run_pk FROM runs r"
                 " JOIN projects p ON p.id = r.project_id"
                 " WHERE p.project_key = %s"
                 " ORDER BY r.scanned_at DESC NULLS LAST, r.id DESC LIMIT 1)"
                 " SELECT f.filename FROM project_files f"
-                " JOIN latest l ON l.project_id = f.project_id AND l.run_id = f.run_id"
+                " JOIN latest l ON l.run_pk = f.run_id"
                 " ORDER BY f.filename",
                 (project_key,),
             ).fetchall()
@@ -491,14 +655,13 @@ def list_project_file_names():
         with connect() as db:
             rows = db.execute(
                 "WITH latest AS ("
-                " SELECT DISTINCT ON (r.project_id) r.project_id, r.run_id"
+                " SELECT DISTINCT ON (r.project_id) r.id AS run_pk, r.project_id"
                 " FROM runs r"
                 " ORDER BY r.project_id, r.scanned_at DESC NULLS LAST, r.id DESC)"
                 " SELECT p.project_key, f.filename"
                 " FROM latest l"
                 " JOIN projects p ON p.id = l.project_id"
-                " JOIN project_files f"
-                "   ON f.project_id = l.project_id AND f.run_id = l.run_id"
+                " JOIN project_files f ON f.run_id = l.run_pk"
             ).fetchall()
     result = {}
     for row in rows:
@@ -696,6 +859,16 @@ def change_password(user_id, current_password, new_password, keep_token=None):
             return True
 
 
+# Логин: буквы, цифры и _ . - @. Кавычки, точка с запятой, пробелы и
+# комментарии недопустимы: это дополнительная защита от SQL-инъекций
+# вместе с параметризованными запросами.
+USERNAME_PATTERN = re.compile(r"^[A-Za-zА-Яа-яЁё0-9_.@-]{2,50}$")
+
+
+def is_valid_username(username):
+    return isinstance(username, str) and bool(USERNAME_PATTERN.fullmatch(username))
+
+
 def _clean_role(role):
     role = (role or "user").strip().lower()
     if role not in ROLE_CODES:
@@ -705,8 +878,8 @@ def _clean_role(role):
 
 def _clean_plan(plan):
     plan = (plan or DEFAULT_PLAN).strip().lower()
-    if plan not in PLAN_CODES:
-        raise ValueError(f"Неизвестный тариф: {plan}")
+    if not plan:
+        raise ValueError("Укажите код тарифа")
     return plan
 
 
@@ -729,44 +902,259 @@ def list_plans():
     ]
 
 
-def create_user(username, password, role="user", plan=None, actor_id=None):
+_PLAN_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def _plan_code_from_title(title):
+    """Делает код тарифа из названия: латиница, цифры и дефис."""
+    parts = []
+    for ch in title.lower():
+        if ch.isascii() and ch.isalnum():
+            parts.append(ch)
+        elif ch in _PLAN_TRANSLIT:
+            parts.append(_PLAN_TRANSLIT[ch])
+        else:
+            parts.append("-")
+    code = "".join(parts).strip("-")
+    while "--" in code:
+        code = code.replace("--", "-")
+    code = code[:30].strip("-")
+    return code or "plan"
+
+
+def create_plan(code, title, max_repos, price_rub=0, target_segment="", actor_id=None):
+    """Создаёт новый тариф и возвращает его поля."""
+    code = (code or "").strip().lower()
+    if code and (
+        len(code) > 40
+        or not code.isascii()
+        or not all(ch.isalnum() or ch in "_-" for ch in code)
+    ):
+        raise ValueError(
+            "Код тарифа: латинские буквы, цифры, дефис или подчёркивание"
+        )
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("Укажите название тарифа")
+    if len(title) > 100:
+        raise ValueError("Название тарифа длиннее 100 символов")
+    try:
+        max_repos = int(max_repos)
+        price_rub = int(price_rub or 0)
+    except (TypeError, ValueError):
+        raise ValueError("Лимит и цена должны быть целыми числами")
+    if max_repos < 0:
+        raise ValueError("Лимит репозиториев не может быть отрицательным")
+    if price_rub < 0:
+        raise ValueError("Цена не может быть отрицательной")
+    target_segment = (target_segment or "").strip()
+    if len(target_segment) > 200:
+        raise ValueError("Целевой сегмент длиннее 200 символов")
+    with _lock:
+        with connect() as db:
+            if not code:
+                base = _plan_code_from_title(title)
+                code = base
+                number = 2
+                while db.execute(
+                    "SELECT id FROM plans WHERE code = %s", (code,)
+                ).fetchone() is not None:
+                    code = f"{base}-{number}"
+                    number += 1
+            else:
+                exists = db.execute(
+                    "SELECT id FROM plans WHERE code = %s", (code,)
+                ).fetchone()
+                if exists is not None:
+                    raise ValueError("Тариф с таким кодом уже есть")
+            row = db.execute(
+                "INSERT INTO plans (code, title, max_repos, price_rub,"
+                " target_segment) VALUES (%s, %s, %s, %s, %s)"
+                " RETURNING code, title, max_repos, price_rub, target_segment",
+                (code, title, max_repos, price_rub, target_segment),
+            ).fetchone()
+            _audit(
+                db,
+                actor_id,
+                "plan.create",
+                "plan",
+                code,
+                {
+                    "title": title,
+                    "max_repos": max_repos,
+                    "price_rub": price_rub,
+                    "target_segment": target_segment,
+                },
+            )
+    return dict(row)
+
+
+def update_plan(code, title, max_repos, price_rub=0, target_segment="", actor_id=None):
+    """Изменяет поля тарифа. Код тарифа не меняется."""
+    code = (code or "").strip().lower()
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("Укажите название тарифа")
+    if len(title) > 100:
+        raise ValueError("Название тарифа длиннее 100 символов")
+    try:
+        max_repos = int(max_repos)
+        price_rub = int(price_rub or 0)
+    except (TypeError, ValueError):
+        raise ValueError("Лимит и цена должны быть целыми числами")
+    if max_repos < 0:
+        raise ValueError("Лимит репозиториев не может быть отрицательным")
+    if price_rub < 0:
+        raise ValueError("Цена не может быть отрицательной")
+    target_segment = (target_segment or "").strip()
+    if len(target_segment) > 200:
+        raise ValueError("Целевой сегмент длиннее 200 символов")
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                "UPDATE plans SET title = %s, max_repos = %s, price_rub = %s,"
+                " target_segment = %s WHERE code = %s"
+                " RETURNING code, title, max_repos, price_rub, target_segment",
+                (title, max_repos, price_rub, target_segment, code),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Тариф не найден")
+            _audit(
+                db,
+                actor_id,
+                "plan.update",
+                "plan",
+                code,
+                {
+                    "title": title,
+                    "max_repos": max_repos,
+                    "price_rub": price_rub,
+                    "target_segment": target_segment,
+                },
+            )
+    return dict(row)
+
+
+def delete_plan(code, actor_id=None):
+    """Удаляет тариф, если он не используется компаниями и не попал в историю."""
+    code = (code or "").strip().lower()
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                "SELECT id, title FROM plans WHERE code = %s", (code,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("Тариф не найден")
+            if code == DEFAULT_PLAN:
+                raise ValueError("Базовый тариф Free удалить нельзя")
+            companies = db.execute(
+                "SELECT COUNT(*) AS count FROM companies WHERE plan_id = %s",
+                (row["id"],),
+            ).fetchone()["count"]
+            if companies:
+                raise ValueError(
+                    f"Тариф используют компании: {companies}."
+                    " Сначала смените им тариф"
+                )
+            history = db.execute(
+                "SELECT COUNT(*) AS count FROM company_plan_history"
+                " WHERE plan_id = %s",
+                (row["id"],),
+            ).fetchone()["count"]
+            if history:
+                raise ValueError(
+                    "Тариф есть в истории смены тарифов. Удалить его нельзя"
+                )
+            db.execute("DELETE FROM plans WHERE id = %s", (row["id"],))
+            _audit(
+                db, actor_id, "plan.delete", "plan", code,
+                {"title": row["title"]},
+            )
+    return {"deleted": code}
+
+
+def create_user(
+    username, password, role="user", plan=None, actor_id=None,
+    company_id=None, company_name=None,
+):
+    """Создаёт пользователя. Компания — существующая или новая с названием."""
+    username = (username or "").strip()
+    if not is_valid_username(username):
+        raise ValueError("Логин: 2–50 символов, буквы, цифры и _ . - @")
     role = _clean_role(role)
+    plan_given = plan is not None
     plan_code = None if role == "admin" else _clean_plan(plan)
     with _lock:
         with connect() as db:
             role_id = _role_id(db, role)
-            plan_id = _plan_id(db, plan_code) if plan_code else None
+            if company_id is not None:
+                if plan_given:
+                    raise ValueError("Тариф задаётся для новой компании")
+                exists = db.execute(
+                    "SELECT id FROM companies WHERE id = %s", (company_id,)
+                ).fetchone()
+                if exists is None:
+                    raise ValueError("Компания не найдена")
+                new_company = False
+            else:
+                company_plan_id = (
+                    _plan_id(db, plan_code) if plan_code
+                    else _plan_id(db, DEFAULT_PLAN)
+                )
+                if company_plan_id is None:
+                    raise ValueError(
+                        f"Неизвестный тариф: {plan_code or DEFAULT_PLAN}"
+                    )
+                company_id = _create_company(
+                    db, company_name or username, company_plan_id
+                )
+                new_company = True
             row = db.execute(
-                "INSERT INTO users (username, password_hash, role_id, created_at)"
-                " VALUES (%s, %s, %s, %s) RETURNING id, username",
-                (username, hash_password(password), role_id, now_iso()),
+                "INSERT INTO users (username, password_hash, role_id,"
+                " company_id, created_at)"
+                " VALUES (%s, %s, %s, %s, %s) RETURNING id, username",
+                (
+                    username,
+                    hash_password(password),
+                    role_id,
+                    company_id,
+                    now_iso(),
+                ),
             ).fetchone()
-            subscription_id = None
-            if plan_code:
-                # Личная подписка нового пользователя; участников можно добавить позже.
-                subscription_id = _create_subscription(
-                    db, username, plan_id, row["id"]
-                )
-                db.execute(
-                    "UPDATE users SET subscription_id = %s WHERE id = %s",
-                    (subscription_id, row["id"]),
-                )
-            _remember_plan(db, subscription_id, plan_id, actor_id)
+            if new_company:
+                _remember_plan(db, company_id, company_plan_id, actor_id)
+            company = db.execute(
+                "SELECT c.name, p.code AS plan_code FROM companies c"
+                " JOIN plans p ON p.id = c.plan_id WHERE c.id = %s",
+                (company_id,),
+            ).fetchone()
             _audit(
                 db,
                 actor_id,
                 "user.create",
                 "user",
                 row["id"],
-                {"username": row["username"], "role": role, "plan": plan_code},
+                {
+                    "username": row["username"],
+                    "role": role,
+                    "plan": plan_code or company["plan_code"],
+                    "company_id": company_id,
+                    "company_name": company["name"],
+                },
             )
     plan_info = None
-    if plan_code:
+    if role != "admin":
         plan_info = next(
             (
                 p
                 for p in list_plans()
-                if p["code"] == plan_code
+                if p["code"] == company["plan_code"]
             ),
             None,
         )
@@ -775,6 +1163,7 @@ def create_user(username, password, role="user", plan=None, actor_id=None):
         "username": row["username"],
         "role": role,
         "plan": plan_info,
+        "company": {"id": company_id, "name": company["name"]},
     }
 
 
@@ -847,13 +1236,15 @@ def session_user(token):
     with _lock:
         with connect() as db:
             row = db.execute(
-                "SELECT u.id, u.username, r.code AS role, s.expires_at, "
+                "SELECT u.id, u.username, r.code AS role, s.expires_at,"
+                " u.company_id, co.name AS company_name, "
                 + PLAN_SELECT
-                + ", " + USED_REPOS_SQL + " AS used_repos"
+                + ", " + USED_REPOS_SELECT + " AS used_repos"
                 " FROM sessions s"
                 " JOIN users u ON u.id = s.user_id"
                 " JOIN roles r ON r.id = u.role_id "
                 + PLAN_JOIN
+                + USED_REPOS_JOIN
                 + " WHERE s.token_hash = %s",
                 (token_hash(token),),
             ).fetchone()
@@ -892,26 +1283,142 @@ def list_roles():
     return [{"code": row["code"], "title": row["title"]} for row in rows]
 
 
+def list_companies():
+    """Компании с тарифом и числом сотрудников."""
+    with _lock:
+        with connect() as db:
+            rows = db.execute(
+                "SELECT c.id, c.name, p.code AS plan_code,"
+                " p.title AS plan_title, p.max_repos AS max_repos,"
+                " (SELECT COUNT(*) FROM users u"
+                "  WHERE u.company_id = c.id) AS users_count"
+                " FROM companies c JOIN plans p ON p.id = c.plan_id"
+                " ORDER BY c.id"
+            ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "plan_code": row["plan_code"],
+            "plan_title": row["plan_title"],
+            "max_repos": row["max_repos"],
+            "users_count": row["users_count"],
+        }
+        for row in rows
+    ]
+
+
+def _company_row_to_dict(row):
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "plan_code": row["plan_code"],
+        "plan_title": row["plan_title"],
+        "max_repos": row["max_repos"],
+        "users_count": row["users_count"],
+    }
+
+
+_COMPANY_SELECT = (
+    "SELECT c.id, c.name, p.code AS plan_code,"
+    " p.title AS plan_title, p.max_repos AS max_repos,"
+    " (SELECT COUNT(*) FROM users u"
+    "  WHERE u.company_id = c.id) AS users_count"
+    " FROM companies c JOIN plans p ON p.id = c.plan_id"
+)
+
+
+def get_company(company_id):
+    """Компания с тарифом и числом сотрудников."""
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                _COMPANY_SELECT + " WHERE c.id = %s", (company_id,)
+            ).fetchone()
+    return _company_row_to_dict(row) if row else None
+
+
+def create_company(name, plan=None, actor_id=None):
+    """Создаёт компанию с тарифом."""
+    name = _clean_company_name(name)
+    plan_code = _clean_plan(plan)
+    with _lock:
+        with connect() as db:
+            plan_id = _plan_id(db, plan_code)
+            if plan_id is None:
+                raise ValueError(f"Неизвестный тариф: {plan_code}")
+            company_id = _create_company(db, name, plan_id)
+            _remember_plan(db, company_id, plan_id, actor_id)
+            _audit(
+                db,
+                actor_id,
+                "company.create",
+                "company",
+                company_id,
+                {"name": name, "plan": plan_code},
+            )
+    return get_company(company_id)
+
+
+def update_company(company_id, name=None, plan=None, actor_id=None):
+    """Переименовывает компанию и меняет её тариф."""
+    new_name = _clean_company_name(name) if name is not None else None
+    new_plan = _clean_plan(plan) if plan is not None else None
+    with _lock:
+        with connect() as db:
+            row = db.execute(
+                "SELECT c.id, c.name, c.plan_id, p.code AS plan_code"
+                " FROM companies c JOIN plans p ON p.id = c.plan_id"
+                " WHERE c.id = %s",
+                (company_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Компания не найдена")
+            plan_id = row["plan_id"]
+            if new_plan is not None and new_plan != row["plan_code"]:
+                plan_id = _plan_id(db, new_plan)
+                if plan_id is None:
+                    raise ValueError(f"Неизвестный тариф: {new_plan}")
+            final_name = new_name if new_name is not None else row["name"]
+            changed = final_name != row["name"] or plan_id != row["plan_id"]
+            if changed:
+                db.execute(
+                    "UPDATE companies SET name = %s, plan_id = %s,"
+                    " updated_at = now() WHERE id = %s",
+                    (final_name, plan_id, company_id),
+                )
+            if plan_id != row["plan_id"]:
+                _remember_plan(db, company_id, plan_id, actor_id)
+            if changed:
+                _audit(
+                    db,
+                    actor_id,
+                    "company.update",
+                    "company",
+                    company_id,
+                    {"name": final_name, "plan": new_plan or row["plan_code"]},
+                )
+    return get_company(company_id)
+
+
 def list_users():
     with _lock:
         with connect() as db:
             rows = db.execute(
-                """
-                SELECT u.id, u.username, r.code AS role, r.title AS role_title,
-                       u.created_at,
-                       (SELECT COUNT(*) FROM sessions s
-                        WHERE s.user_id = u.id AND s.expires_at > now()) AS active_sessions,
-                """
-                + USED_REPOS_SQL
-                + """ AS used_repos,
-                       """
+                "SELECT u.id, u.username, r.code AS role, r.title AS role_title,"
+                " u.created_at, u.company_id, co.name AS company_name,"
+                " COALESCE(ss.active_sessions, 0) AS active_sessions, "
+                + USED_REPOS_SELECT
+                + " AS used_repos, "
                 + PLAN_SELECT
-                + """
-                FROM users u
-                JOIN roles r ON r.id = u.role_id
-                """
+                + " FROM users u JOIN roles r ON r.id = u.role_id "
                 + PLAN_JOIN
-                + " ORDER BY u.id"
+                + USED_REPOS_JOIN
+                + " LEFT JOIN ("
+                " SELECT user_id, COUNT(*) AS active_sessions FROM sessions"
+                " WHERE expires_at > now() GROUP BY user_id"
+                ") ss ON ss.user_id = u.id"
+                " ORDER BY u.id"
             ).fetchall()
     result = []
     for row in rows:
@@ -920,11 +1427,13 @@ def list_users():
             "username": row["username"],
             "role": row["role"],
             "role_title": row["role_title"],
+            "company": {"id": row["company_id"], "name": row["company_name"]},
             "created_at": row["created_at"].isoformat(timespec="seconds"),
             "active_sessions": row["active_sessions"],
             "used_repos": row["used_repos"],
         }
-        item.update(_plan_fields(row))
+        if row["role"] != "admin":
+            item.update(_plan_fields(row))
         result.append(item)
     return result
 
@@ -934,7 +1443,7 @@ def get_user(user_id):
         with connect() as db:
             row = db.execute(
                 "SELECT u.id, u.username, r.code AS role, r.title AS role_title,"
-                " u.created_at, "
+                " u.created_at, u.company_id, co.name AS company_name, "
                 + PLAN_SELECT
                 + " FROM users u JOIN roles r ON r.id = u.role_id "
                 + PLAN_JOIN
@@ -961,36 +1470,26 @@ def update_user_role(user_id, role, actor_id=None):
             before = db.execute(
                 "SELECT r.code AS role, s.plan_id FROM users u"
                 " JOIN roles r ON r.id = u.role_id"
-                " LEFT JOIN subscriptions s ON s.id = u.subscription_id"
+                " LEFT JOIN companies s ON s.id = u.company_id"
                 " WHERE u.id = %s",
                 (user_id,),
             ).fetchone()
             role_id = _role_id(db, role)
-            subscription_id = None
-            if role == "admin":
-                row = db.execute(
-                    "UPDATE users SET role_id = %s, subscription_id = NULL,"
-                    " updated_at = now()"
-                    " WHERE id = %s RETURNING id, username",
-                    (role_id, user_id),
-                ).fetchone()
-                plan_id = None
-            else:
-                plan_id = before["plan_id"] if before else None
-                if plan_id is None:
-                    plan_id = _plan_id(db, DEFAULT_PLAN)
-                row = db.execute(
-                    "UPDATE users SET role_id = %s, updated_at = now()"
-                    " WHERE id = %s RETURNING id, username",
-                    (role_id, user_id),
-                ).fetchone()
-                if row is None:
-                    return None
-                subscription_id = _ensure_subscription(
-                    db, row["id"], row["username"], plan_id
-                )
+            # Компания сохраняется при любой роли: без компании пользователь
+            # не остаётся, а ограничения тарифа администратора не касаются.
+            plan_id = before["plan_id"] if before else None
+            if plan_id is None:
+                plan_id = _plan_id(db, DEFAULT_PLAN)
+            row = db.execute(
+                "UPDATE users SET role_id = %s, updated_at = now()"
+                " WHERE id = %s RETURNING id, username",
+                (role_id, user_id),
+            ).fetchone()
             if row is None:
                 return None
+            company_id = _ensure_company(
+                db, row["id"], row["username"], plan_id
+            )
             if before is not None and before["role"] != role:
                 _audit(
                     db,
@@ -1001,7 +1500,7 @@ def update_user_role(user_id, role, actor_id=None):
                     {"from": before["role"], "to": role},
                 )
             if before is not None and before["plan_id"] != plan_id:
-                _remember_plan(db, subscription_id, plan_id, actor_id)
+                _remember_plan(db, company_id, plan_id, actor_id)
     return {"id": row["id"], "username": row["username"], "role": role}
 
 
@@ -1010,10 +1509,12 @@ def update_user_plan(user_id, plan, actor_id=None):
     with _lock:
         with connect() as db:
             plan_id = _plan_id(db, plan)
+            if plan_id is None:
+                raise ValueError(f"Неизвестный тариф: {plan}")
             row = db.execute(
                 "SELECT u.id, u.username, r.code AS role, s.plan_id AS current_plan_id"
                 " FROM users u JOIN roles r ON r.id = u.role_id"
-                " LEFT JOIN subscriptions s ON s.id = u.subscription_id"
+                " LEFT JOIN companies s ON s.id = u.company_id"
                 " WHERE u.id = %s",
                 (user_id,),
             ).fetchone()
@@ -1021,16 +1522,16 @@ def update_user_plan(user_id, plan, actor_id=None):
                 return None
             if row["current_plan_id"] == plan_id:
                 return {"id": row["id"], "username": row["username"]}
-            # Тариф принадлежит подписке: меняется для всех её участников.
-            subscription_id = _ensure_subscription(
+            # Тариф принадлежит компании: меняется для всех её участников.
+            company_id = _ensure_company(
                 db, row["id"], row["username"], plan_id
             )
             db.execute(
-                "UPDATE subscriptions SET plan_id = %s, updated_at = now()"
+                "UPDATE companies SET plan_id = %s, updated_at = now()"
                 " WHERE id = %s",
-                (plan_id, subscription_id),
+                (plan_id, company_id),
             )
-            _remember_plan(db, subscription_id, plan_id, actor_id)
+            _remember_plan(db, company_id, plan_id, actor_id)
             _audit(
                 db,
                 actor_id,
@@ -1043,19 +1544,20 @@ def update_user_plan(user_id, plan, actor_id=None):
 
 
 def record_user_repo(user_id, repo_key, project_key):
-    """Запоминает проверку репозитория подпиской пользователя.
+    """Запоминает проверку репозитория компанией пользователя.
 
-    Место и доступ принадлежат подписке: все её участники получают доступ
+    Место и доступ принадлежат компании: все её участники получают доступ
     к проекту, а место не освобождается при удалении сотрудника.
     """
     with _lock:
         with connect() as db:
             db.execute(
-                "INSERT INTO subscription_repos (subscription_id, project_id)"
-                " SELECT u.subscription_id, p.id FROM users u, projects p"
-                " WHERE u.id = %s AND u.subscription_id IS NOT NULL"
-                " AND p.project_key = %s"
-                " ON CONFLICT (subscription_id, project_id) DO NOTHING",
+                "INSERT INTO company_repos (company_id, project_id)"
+                " SELECT u.company_id, p.id"
+                " FROM users u JOIN roles r ON r.id = u.role_id, projects p"
+                " WHERE u.id = %s AND u.company_id IS NOT NULL"
+                " AND r.code <> 'admin' AND p.project_key = %s"
+                " ON CONFLICT (company_id, project_id) DO NOTHING",
                 (user_id, project_key),
             )
 
@@ -1065,7 +1567,7 @@ def list_repo_project_keys():
     with _lock:
         with connect() as db:
             rows = db.execute(
-                "SELECT DISTINCT p.project_key FROM subscription_repos sr"
+                "SELECT DISTINCT p.project_key FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
             ).fetchall()
     return [row["project_key"] for row in rows]
@@ -1076,12 +1578,12 @@ def release_project_repos(project_key):
     with _lock:
         with connect() as db:
             db.execute(
-                "DELETE FROM subscription_repos sr USING projects p"
+                "DELETE FROM company_repos sr USING projects p"
                 " WHERE p.id = sr.project_id AND p.project_key = %s",
                 (project_key,),
             )
             db.execute(
-                "DELETE FROM subscription_access sa USING projects p"
+                "DELETE FROM company_access sa USING projects p"
                 " WHERE p.id = sa.project_id AND p.project_key = %s",
                 (project_key,),
             )
@@ -1093,7 +1595,7 @@ def user_can_scan(user_id, repo_key):
     with _lock:
         with connect() as db:
             row = db.execute(
-                "SELECT r.code AS role, u.subscription_id, "
+                "SELECT r.code AS role, u.company_id, "
                 + PLAN_SELECT
                 + " FROM users u JOIN roles r ON r.id = u.role_id "
                 + PLAN_JOIN
@@ -1104,23 +1606,23 @@ def user_can_scan(user_id, repo_key):
                 return {"reason": "Пользователь не найден"}
             if row["role"] == "admin":
                 return None
-            subscription_id = row["subscription_id"]
-            # Лимит и занятые места общие на подписку: репозиторий другого
+            company_id = row["company_id"]
+            # Лимит и занятые места общие на компанию: репозиторий другого
             # участника или бывшего сотрудника не новый.
             already = db.execute(
-                "SELECT 1 FROM subscription_repos sr"
+                "SELECT 1 FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
-                " WHERE sr.subscription_id = %s AND lower(p.repo) = %s LIMIT 1",
-                (subscription_id, repo_key),
+                " WHERE sr.company_id = %s AND lower(p.repo) = %s LIMIT 1",
+                (company_id, repo_key),
             ).fetchone()
             if already:
                 return None
             used = db.execute(
                 "SELECT COUNT(DISTINCT lower(p.repo)) AS count"
-                " FROM subscription_repos sr"
+                " FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
-                " WHERE sr.subscription_id = %s",
-                (subscription_id,),
+                " WHERE sr.company_id = %s",
+                (company_id,),
             ).fetchone()["count"]
             max_repos = row["plan_max_repos"] or 0
             if used < max_repos:
@@ -1134,13 +1636,13 @@ def user_can_scan(user_id, repo_key):
 
 
 def owned_project_keys(user_id):
-    """Проекты, которые занимают место подписки пользователя."""
+    """Проекты, которые занимают место компании пользователя."""
     with _lock:
         with connect() as db:
             rows = db.execute(
-                "SELECT p.project_key FROM subscription_repos sr"
+                "SELECT p.project_key FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
-                " JOIN users u ON u.subscription_id = sr.subscription_id"
+                " JOIN users u ON u.company_id = sr.company_id"
                 " WHERE u.id = %s",
                 (user_id,),
             ).fetchall()
@@ -1148,38 +1650,38 @@ def owned_project_keys(user_id):
 
 
 def accessible_project_keys(user_id):
-    """Проекты, к которым есть доступ у подписки пользователя."""
+    """Проекты, к которым есть доступ у компании пользователя."""
     with _lock:
         with connect() as db:
             rows = db.execute(
-                "SELECT p.project_key FROM subscription_repos sr"
+                "SELECT p.project_key FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
-                " WHERE sr.subscription_id ="
-                " (SELECT subscription_id FROM users WHERE id = %s)"
-                " UNION SELECT p.project_key FROM subscription_access sa"
+                " WHERE sr.company_id ="
+                " (SELECT company_id FROM users WHERE id = %s)"
+                " UNION SELECT p.project_key FROM company_access sa"
                 " JOIN projects p ON p.id = sa.project_id"
-                " WHERE sa.subscription_id ="
-                " (SELECT subscription_id FROM users WHERE id = %s)",
+                " WHERE sa.company_id ="
+                " (SELECT company_id FROM users WHERE id = %s)",
                 (user_id, user_id),
             ).fetchall()
     return {row["project_key"] for row in rows}
 
 
 def user_has_project_access(user_id, project_key):
-    """Доступ к проекту даёт владение или выдача подписке пользователя."""
+    """Доступ к проекту даёт владение или выдача компании пользователя."""
     with _lock:
         with connect() as db:
             return (
                 db.execute(
                     "SELECT 1 FROM users u"
-                    " WHERE u.id = %s AND u.subscription_id IS NOT NULL AND ("
-                    " EXISTS (SELECT 1 FROM subscription_repos sr"
+                    " WHERE u.id = %s AND u.company_id IS NOT NULL AND ("
+                    " EXISTS (SELECT 1 FROM company_repos sr"
                     " JOIN projects p ON p.id = sr.project_id"
-                    " WHERE sr.subscription_id = u.subscription_id"
+                    " WHERE sr.company_id = u.company_id"
                     " AND p.project_key = %s)"
-                    " OR EXISTS (SELECT 1 FROM subscription_access sa"
+                    " OR EXISTS (SELECT 1 FROM company_access sa"
                     " JOIN projects p ON p.id = sa.project_id"
-                    " WHERE sa.subscription_id = u.subscription_id"
+                    " WHERE sa.company_id = u.company_id"
                     " AND p.project_key = %s))",
                     (user_id, project_key, project_key),
                 ).fetchone()
@@ -1188,14 +1690,14 @@ def user_has_project_access(user_id, project_key):
 
 
 def user_scanned_project(user_id, project_key):
-    """Занимает ли подписка пользователя место за этот проект."""
+    """Занимает ли компания пользователя место за этот проект."""
     with _lock:
         with connect() as db:
             return (
                 db.execute(
-                    "SELECT 1 FROM subscription_repos sr"
+                    "SELECT 1 FROM company_repos sr"
                     " JOIN projects p ON p.id = sr.project_id"
-                    " JOIN users u ON u.subscription_id = sr.subscription_id"
+                    " JOIN users u ON u.company_id = sr.company_id"
                     " WHERE u.id = %s AND p.project_key = %s",
                     (user_id, project_key),
                 ).fetchone()
@@ -1204,21 +1706,21 @@ def user_scanned_project(user_id, project_key):
 
 
 def user_has_repo_access(user_id, repo_key):
-    """Есть ли у подписки пользователя доступ к этому репозиторию."""
+    """Есть ли у компании пользователя доступ к этому репозиторию."""
     repo_key = (repo_key or "").lower()
     with _lock:
         with connect() as db:
             return (
                 db.execute(
                     "SELECT 1 FROM users u"
-                    " WHERE u.id = %s AND u.subscription_id IS NOT NULL AND ("
-                    " EXISTS (SELECT 1 FROM subscription_repos sr"
+                    " WHERE u.id = %s AND u.company_id IS NOT NULL AND ("
+                    " EXISTS (SELECT 1 FROM company_repos sr"
                     " JOIN projects p ON p.id = sr.project_id"
-                    " WHERE sr.subscription_id = u.subscription_id"
+                    " WHERE sr.company_id = u.company_id"
                     " AND lower(p.repo) = %s)"
-                    " OR EXISTS (SELECT 1 FROM subscription_access sa"
+                    " OR EXISTS (SELECT 1 FROM company_access sa"
                     " JOIN projects p ON p.id = sa.project_id"
-                    " WHERE sa.subscription_id = u.subscription_id"
+                    " WHERE sa.company_id = u.company_id"
                     " AND lower(p.repo) = %s))",
                     (user_id, repo_key, repo_key),
                 ).fetchone()
@@ -1227,17 +1729,17 @@ def user_has_repo_access(user_id, repo_key):
 
 
 def other_repo_owner_exists(user_id, repo_key):
-    """Занят ли репозиторий другой подпиской."""
+    """Занят ли репозиторий другой компанией."""
     repo_key = (repo_key or "").lower()
     with _lock:
         with connect() as db:
             return (
                 db.execute(
-                    "SELECT 1 FROM subscription_repos sr"
+                    "SELECT 1 FROM company_repos sr"
                     " JOIN projects p ON p.id = sr.project_id"
                     " WHERE lower(p.repo) = %s"
-                    " AND sr.subscription_id IS DISTINCT FROM"
-                    " (SELECT subscription_id FROM users WHERE id = %s) LIMIT 1",
+                    " AND sr.company_id IS DISTINCT FROM"
+                    " (SELECT company_id FROM users WHERE id = %s) LIMIT 1",
                     (repo_key, user_id),
                 ).fetchone()
                 is not None
@@ -1273,26 +1775,26 @@ def list_all_projects():
 
 
 def list_repo_access(project_key):
-    """Кто имеет доступ к проекту: участники подписок-владельцев и получивших доступ."""
+    """Кто имеет доступ к проекту: участники компаний-владельцев и получивших доступ."""
     with _lock:
         with connect() as db:
             rows = db.execute(
                 """
                 SELECT u.id AS user_id, u.username, r.code AS role,
-                       (o.subscription_id IS NOT NULL) AS owner
+                       (o.company_id IS NOT NULL) AS owner
                 FROM (
-                    SELECT sr.subscription_id FROM subscription_repos sr
+                    SELECT sr.company_id FROM company_repos sr
                     JOIN projects p ON p.id = sr.project_id
                     WHERE p.project_key = %s
                     UNION
-                    SELECT sa.subscription_id FROM subscription_access sa
+                    SELECT sa.company_id FROM company_access sa
                     JOIN projects p ON p.id = sa.project_id
                     WHERE p.project_key = %s
                 ) acc
-                JOIN users u ON u.subscription_id = acc.subscription_id
+                JOIN users u ON u.company_id = acc.company_id
                 JOIN roles r ON r.id = u.role_id
-                LEFT JOIN subscription_repos o
-                    ON o.subscription_id = acc.subscription_id
+                LEFT JOIN company_repos o
+                    ON o.company_id = acc.company_id
                     AND o.project_id =
                         (SELECT id FROM projects WHERE project_key = %s)
                 ORDER BY owner DESC, lower(u.username)
@@ -1311,20 +1813,20 @@ def list_repo_access(project_key):
 
 
 def grant_repo_access(project_key, user_id, actor_id=None):
-    """Выдаёт подписке пользователя доступ к проекту."""
+    """Выдаёт компании пользователя доступ к проекту."""
     with _lock:
         with connect() as db:
-            subscription = db.execute(
-                "SELECT subscription_id FROM users WHERE id = %s", (user_id,)
+            company = db.execute(
+                "SELECT company_id FROM users WHERE id = %s", (user_id,)
             ).fetchone()
-            if subscription is None or subscription["subscription_id"] is None:
+            if company is None or company["company_id"] is None:
                 return False
-            subscription_id = subscription["subscription_id"]
+            company_id = company["company_id"]
             owns = db.execute(
-                "SELECT 1 FROM subscription_repos sr"
+                "SELECT 1 FROM company_repos sr"
                 " JOIN projects p ON p.id = sr.project_id"
-                " WHERE sr.subscription_id = %s AND p.project_key = %s",
-                (subscription_id, project_key),
+                " WHERE sr.company_id = %s AND p.project_key = %s",
+                (company_id, project_key),
             ).fetchone()
             if owns:
                 return True
@@ -1333,46 +1835,60 @@ def grant_repo_access(project_key, user_id, actor_id=None):
             ).fetchone()
             if project is None:
                 return False
+            target = db.execute(
+                "SELECT username FROM users WHERE id = %s", (user_id,)
+            ).fetchone()
+            target_name = target["username"] if target else None
             db.execute(
-                "INSERT INTO subscription_access"
-                " (project_id, subscription_id, granted_by)"
+                "INSERT INTO company_access"
+                " (project_id, company_id, granted_by)"
                 " VALUES (%s, %s, %s)"
-                " ON CONFLICT (project_id, subscription_id) DO UPDATE SET"
+                " ON CONFLICT (project_id, company_id) DO UPDATE SET"
                 " granted_by = EXCLUDED.granted_by, granted_at = now()",
-                (project["id"], subscription_id, actor_id),
+                (project["id"], company_id, actor_id),
             )
+            details = {
+                "user_id": user_id,
+                "username": target_name,
+                "company_id": company_id,
+            }
             _audit(
-                db,
-                actor_id,
-                "repo.access_grant",
-                "project",
-                project_key,
-                {"user_id": user_id, "subscription_id": subscription_id},
+                db, actor_id, "repo.access_grant", "project", project_key, details
+            )
+            _project_action(
+                db, project["id"], "repo.access_grant", actor_id, details=details
             )
     return True
 
 
 def revoke_repo_access(project_key, user_id, actor_id=None):
-    """Забирает у подписки пользователя выданный доступ к проекту."""
+    """Забирает у компании пользователя выданный доступ к проекту."""
     with _lock:
         with connect() as db:
             row = db.execute(
-                "DELETE FROM subscription_access sa"
+                "DELETE FROM company_access sa"
                 " USING users u, projects p"
-                " WHERE u.id = %s AND sa.subscription_id = u.subscription_id"
+                " WHERE u.id = %s AND sa.company_id = u.company_id"
                 " AND p.id = sa.project_id AND p.project_key = %s"
-                " RETURNING sa.subscription_id",
+                " RETURNING sa.company_id, sa.project_id",
                 (user_id, project_key),
             ).fetchone()
             if row is None:
                 return False
+            target = db.execute(
+                "SELECT username FROM users WHERE id = %s", (user_id,)
+            ).fetchone()
+            details = {
+                "user_id": user_id,
+                "username": target["username"] if target else None,
+                "company_id": row["company_id"],
+            }
             _audit(
-                db,
-                actor_id,
-                "repo.access_revoke",
-                "project",
-                project_key,
-                {"user_id": user_id, "subscription_id": row["subscription_id"]},
+                db, actor_id, "repo.access_revoke", "project", project_key, details
+            )
+            _project_action(
+                db, row["project_id"], "repo.access_revoke", actor_id,
+                details=details,
             )
     return True
 
@@ -1416,24 +1932,24 @@ def delete_user(user_id, actor_id=None):
                 {"username": target["username"]},
             )
             db.execute("DELETE FROM users WHERE id = %s", (user_id,))
-            # Подписка без участников больше не нужна: её места и доступы
-            # уходят каскадом. Общие подписки с другими участниками остаются.
+            # Компания без участников больше не нужна: её места и доступы
+            # уходят каскадом. Общие компании с другими участниками остаются.
             db.execute(
-                "DELETE FROM subscriptions s WHERE NOT EXISTS ("
-                " SELECT 1 FROM users u WHERE u.subscription_id = s.id)"
+                "DELETE FROM companies s WHERE NOT EXISTS ("
+                " SELECT 1 FROM users u WHERE u.company_id = s.id)"
             )
     return True
 
 
 def list_plan_history(user_id, limit=50):
-    """История тарифов подписки пользователя: последняя запись первой."""
+    """История тарифов компании пользователя: последняя запись первой."""
     with _lock:
         with connect() as db:
             rows = db.execute(
                 "SELECT h.id, h.changed_at, p.code AS plan_code,"
                 " p.title AS plan_title, a.username AS changed_by_name"
-                " FROM subscription_plan_history h"
-                " JOIN users u ON u.subscription_id = h.subscription_id"
+                " FROM company_plan_history h"
+                " JOIN users u ON u.company_id = h.company_id"
                 " LEFT JOIN plans p ON p.id = h.plan_id"
                 " LEFT JOIN users a ON a.id = h.changed_by"
                 " WHERE u.id = %s"

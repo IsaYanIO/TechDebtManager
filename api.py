@@ -293,11 +293,17 @@ def snapshot_from_directory(directory, issues_count=None, captured_at=None):
     return snapshot_from_sonar_payload(payload, issues_count, captured_at)
 
 
-def snapshot_for_run(run_entry):
-    """Снимок метрик прошлой проверки из записи запуска в базе."""
-    if not isinstance(run_entry, dict):
+def snapshot_for_previous_run(project_key, run_entry):
+    """Снимок метрик прошлой проверки из файла metrics_snapshot.json."""
+    if not run_entry:
         return None
-    snapshot = run_entry.get("snapshot")
+    raw = auth.get_project_file(
+        project_key, SNAPSHOT_FILENAME, run=run_entry.get("run")
+    )
+    try:
+        snapshot = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
     if isinstance(snapshot, dict) and isinstance(snapshot.get("metrics"), dict):
         return snapshot
     return None
@@ -364,7 +370,8 @@ def build_comparison(current_snapshot, previous_snapshot, previous_entry, curren
 
 
 def save_project_result(
-    project_key, repo, duration_seconds, issues, repo_url=None, branch=None, sla_met=None
+    project_key, repo, duration_seconds, issues, repo_url=None, branch=None,
+    sla_met=None, actor_id=None
 ):
     """Сохраняет проект, проверку и файлы отчётов в PostgreSQL."""
     existing_runs = read_project_runs(project_key)
@@ -387,8 +394,8 @@ def save_project_result(
     # Снимок метрик этой проверки и сравнение с предыдущей («до/после»).
     snapshot = snapshot_from_directory(pipeline.DATA_DIR, issues, scanned_at)
     previous_entry = existing_runs[0] if existing_runs else None
-    previous_snapshot = snapshot_for_run(previous_entry)
-    if previous_entry is not None and previous_snapshot is not None:
+    previous_snapshot = snapshot_for_previous_run(project_key, previous_entry)
+    if previous_snapshot is not None:
         comparison = build_comparison(snapshot, previous_snapshot, previous_entry, entry)
     else:
         comparison = {
@@ -404,7 +411,6 @@ def save_project_result(
             "duration_seconds": duration_seconds,
             "issues": issues,
             "sla_met": sla_met,
-            "snapshot": snapshot,
         },
     )
 
@@ -421,6 +427,18 @@ def save_project_result(
         if source.is_file():
             files[source.name] = source.read_text(encoding="utf-8")
     auth.save_project_files(project_key, run_id, files)
+    auth.record_project_action(
+        project_key,
+        "repo.scan",
+        actor_id=actor_id,
+        details={
+            "run": run_id,
+            "branch": branch,
+            "issues": issues,
+            "duration_seconds": duration_seconds,
+            "sla_met": sla_met,
+        },
+    )
     # Новая проверка возвращает проект в историю, даже если его удаляли.
     unhide_project(project_key)
     return entry
@@ -774,6 +792,7 @@ def run_job(
             repo_url=repo_url,
             branch=branch_name,
             sla_met=sla_met,
+            actor_id=user_id,
         )
         if user_id is not None and repo_key:
             auth.record_user_repo(user_id, repo_key, project_key)
@@ -831,7 +850,7 @@ def run_job(
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=1, max_length=100)
+    username: str = Field(min_length=1, max_length=50)
     password: str = Field(min_length=1, max_length=200)
 
 
@@ -845,6 +864,24 @@ def current_user(request: Request):
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/public/stats")
+def public_stats():
+    """Публичные счётчики для главной страницы: без входа и без данных пользователей."""
+    try:
+        return auth.public_stats()
+    except Exception:
+        return {"users": 0, "companies": 0, "projects": 0, "checks": 0, "issues": 0}
+
+
+@app.get("/api/public/plans")
+def public_plans():
+    """Тарифы для главной страницы: названия, лимиты и цены без входа."""
+    try:
+        return {"plans": auth.list_plans()}
+    except Exception:
+        return {"plans": []}
 
 
 LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES") or 10)
@@ -933,6 +970,11 @@ def logout_cookie_kwargs(request):
 @app.post("/api/auth/login")
 def login(payload: LoginRequest, request: Request, response: Response):
     username = payload.username.strip()
+    if not auth.is_valid_username(username):
+        raise HTTPException(
+            status_code=400,
+            detail="Логин: 2–50 символов, буквы, цифры и _ . - @",
+        )
     check_login_rate(request, username)
     old_token = request.cookies.get(auth.COOKIE_NAME)
     user = auth.authenticate(username, payload.password)
@@ -998,6 +1040,16 @@ def require_job_access(job, user):
         raise HTTPException(status_code=403, detail="Нет доступа к этой проверке")
 
 
+@app.get("/api/account/company")
+def account_company(user=Depends(current_user)):
+    """Компания текущего пользователя и список её сотрудников."""
+    company_id = (user.get("company") or {}).get("id")
+    company = auth.user_company(company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Компания не найдена")
+    return company
+
+
 class PasswordChangeRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=200)
     new_password: str = Field(min_length=6, max_length=200)
@@ -1028,6 +1080,23 @@ class AdminUserCreate(BaseModel):
     password: str = Field(min_length=6, max_length=200)
     role: str = Field(default="user", max_length=20)
     plan: str | None = Field(default=None, max_length=20)
+    company_id: int | None = None
+    company_name: str | None = Field(default=None, max_length=100)
+
+
+class AdminPlanCreate(BaseModel):
+    code: str = Field(default="", max_length=40)
+    title: str = Field(min_length=1, max_length=100)
+    max_repos: int = Field(ge=0)
+    price_rub: int = Field(default=0, ge=0)
+    target_segment: str = Field(default="", max_length=200)
+
+
+class AdminPlanUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    max_repos: int = Field(ge=0)
+    price_rub: int = Field(default=0, ge=0)
+    target_segment: str = Field(default="", max_length=200)
 
 
 class AdminUserUpdate(BaseModel):
@@ -1042,7 +1111,47 @@ def admin_list_users(_admin=Depends(current_admin)):
         "users": auth.list_users(),
         "roles": auth.list_roles(),
         "plans": auth.list_plans(),
+        "companies": auth.list_companies(),
     }
+
+
+class AdminCompanyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    plan: str = Field(default="free", max_length=20)
+
+
+class AdminCompanyUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    plan: str | None = Field(default=None, max_length=20)
+
+
+@app.post("/api/admin/companies")
+def admin_create_company(payload: AdminCompanyCreate, admin=Depends(current_admin)):
+    """Создаёт компанию с тарифом."""
+    try:
+        company = auth.create_company(
+            payload.name, payload.plan, actor_id=admin["id"]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return company
+
+
+@app.patch("/api/admin/companies/{company_id}")
+def admin_update_company(
+    company_id: int, payload: AdminCompanyUpdate, admin=Depends(current_admin)
+):
+    """Переименовывает компанию или меняет её тариф."""
+    if payload.name is None and payload.plan is None:
+        raise HTTPException(status_code=400, detail="Нет изменений")
+    try:
+        company = auth.update_company(
+            company_id, payload.name, payload.plan, actor_id=admin["id"]
+        )
+    except ValueError as exc:
+        status = 404 if str(exc) == "Компания не найдена" else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return company
 
 
 @app.get("/api/admin/audit")
@@ -1069,9 +1178,20 @@ def admin_create_user(payload: AdminUserCreate, _admin=Depends(current_admin)):
     role = (payload.role or "user").strip().lower()
     if role == "admin" and payload.plan:
         raise HTTPException(status_code=400, detail="У администратора нет тарифа")
+    if payload.company_id is not None and payload.company_name:
+        raise HTTPException(
+            status_code=400, detail="Выберите компанию или создайте новую"
+        )
+    company_name = payload.company_name
+    if payload.company_name is not None:
+        company_name = payload.company_name.strip()
+        if not company_name:
+            raise HTTPException(status_code=400, detail="Укажите название компании")
     try:
         user = auth.create_user(
-            username, payload.password, role, payload.plan, actor_id=_admin["id"]
+            username, payload.password, role, payload.plan,
+            actor_id=_admin["id"], company_id=payload.company_id,
+            company_name=company_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1134,6 +1254,54 @@ def admin_update_user(
     return result
 
 
+@app.post("/api/admin/plans")
+def admin_create_plan(payload: AdminPlanCreate, admin=Depends(current_admin)):
+    """Создаёт новый тариф."""
+    try:
+        plan = auth.create_plan(
+            payload.code,
+            payload.title,
+            payload.max_repos,
+            payload.price_rub,
+            payload.target_segment,
+            actor_id=admin["id"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return plan
+
+
+@app.patch("/api/admin/plans/{code}")
+def admin_update_plan(
+    code: str, payload: AdminPlanUpdate, admin=Depends(current_admin)
+):
+    """Изменяет тариф."""
+    try:
+        plan = auth.update_plan(
+            code,
+            payload.title,
+            payload.max_repos,
+            payload.price_rub,
+            payload.target_segment,
+            actor_id=admin["id"],
+        )
+    except ValueError as exc:
+        status = 404 if str(exc) == "Тариф не найден" else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return plan
+
+
+@app.delete("/api/admin/plans/{code}")
+def admin_delete_plan(code: str, admin=Depends(current_admin)):
+    """Удаляет тариф, если он не используется."""
+    try:
+        result = auth.delete_plan(code, actor_id=admin["id"])
+    except ValueError as exc:
+        status = 404 if str(exc) == "Тариф не найден" else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return result
+
+
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(user_id: int, admin=Depends(current_admin)):
     target = auth.get_user(user_id)
@@ -1175,7 +1343,7 @@ def admin_grant_repo_access(
     if target.get("role") == "admin":
         raise HTTPException(status_code=400, detail="У администратора уже есть доступ")
     if not auth.grant_repo_access(project_key, payload.user_id, actor_id=admin["id"]):
-        raise HTTPException(status_code=400, detail="У пользователя нет подписки")
+        raise HTTPException(status_code=400, detail="У пользователя нет компании")
     return {
         "project_key": project_key,
         "access": auth.list_repo_access(project_key),
@@ -1223,7 +1391,7 @@ def delete_project(project_key: str, user=Depends(current_user)):
     ):
         raise HTTPException(
             status_code=403,
-            detail="Удалить проект может только его подписка или администратор",
+            detail="Удалить проект может только его компания или администратор",
         )
 
     entry = auth.get_project(project_key)
@@ -1284,6 +1452,20 @@ def prepare_project_data(project_key: str, user=Depends(current_user)):
         "project_key": project_key,
         "directory": project.get("directory") or safe_dir_name(project_key),
         "has_report": auth.get_project_file(project_key, "gigachat_explanations.txt") is not None,
+    }
+
+
+@app.get("/api/projects/{project_key}/actions")
+def project_actions(
+    project_key: str, limit: int = 100, user=Depends(current_user)
+):
+    """История действий с репозиторием: кто, что и когда сделал."""
+    require_project_access(user, project_key)
+    if auth.get_project(project_key) is None:
+        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+    return {
+        "project_key": project_key,
+        "actions": auth.list_project_actions(project_key, limit),
     }
 
 

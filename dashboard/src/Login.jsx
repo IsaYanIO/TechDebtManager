@@ -1,6 +1,7 @@
 import { useState } from 'react';
+import Footer from './Footer';
 
-export default function Login({ onSuccess }) {
+export default function Login({ onSuccess, onBack }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -41,13 +42,17 @@ export default function Login({ onSuccess }) {
   return (
     <div className="login-screen">
       <form className="login-card" onSubmit={handleSubmit}>
-        <div className="login-head">
+        <a
+          className="login-head brand-home"
+          href="/"
+          title="На главную страницу"
+        >
           <span className="brand-mark">TD</span>
           <div>
             <p className="brand-name">TechDebtManager</p>
             <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
           </div>
-        </div>
+        </a>
 
         <div className="login-intro">
           <h1>Технический долг человеческим языком</h1>
@@ -63,6 +68,12 @@ export default function Login({ onSuccess }) {
             autoComplete="username"
             autoFocus
             required
+            minLength={2}
+            maxLength={50}
+            pattern="[A-Za-zА-Яа-яЁё0-9_.@\-]{2,50}"
+            spellCheck={false}
+            autoCapitalize="none"
+            title="2–50 символов: буквы, цифры и _ . - @"
           />
         </label>
 
@@ -116,7 +127,21 @@ export default function Login({ onSuccess }) {
         </button>
 
         {error && <p className="login-error">{error}</p>}
+
+        <a
+          className="login-back"
+          href="/"
+          onClick={(event) => {
+            if (onBack) {
+              event.preventDefault();
+              onBack();
+            }
+          }}
+        >
+          ← На главную
+        </a>
       </form>
+      <Footer />
     </div>
   );
 }

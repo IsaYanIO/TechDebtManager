@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { THEMES, applyTheme, getTheme } from './theme';
+import UserMenu from './UserMenu';
+import Footer from './Footer';
 
-export default function Account({ user, onBack, onLogout }) {
+export default function Account({ user, onLogout, onHome, onDashboard, onAdmin }) {
   const [theme, setTheme] = useState(getTheme);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -9,6 +11,24 @@ export default function Account({ user, onBack, onLogout }) {
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [company, setCompany] = useState(null);
+  const [companyError, setCompanyError] = useState('');
+
+  // Компания пользователя и её сотрудники: данные отдаёт API только для своей компании.
+  useEffect(() => {
+    let active = true;
+    fetch('/api/account/company', { cache: 'no-store' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (active && data) setCompany(data);
+      })
+      .catch(() => {
+        if (active) setCompanyError('Не удалось загрузить данные компании');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function chooseTheme(id) {
     setTheme(applyTheme(id));
@@ -62,17 +82,27 @@ export default function Account({ user, onBack, onLogout }) {
     <div className="page">
       <section className="account-card">
         <div className="account-head">
-          <div className="brand">
+          <button
+            type="button"
+            className="brand brand-home"
+            onClick={onHome}
+            title="На главную страницу"
+          >
             <span className="brand-mark">TD</span>
             <div>
               <p className="brand-name">TechDebtManager</p>
               <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
             </div>
-          </div>
-
-          <button type="button" className="ghost-button" onClick={onBack}>
-            ← К дашборду
           </button>
+
+          <UserMenu
+            user={user}
+            items={[
+              { label: 'Проверка репозиториев', onClick: onDashboard },
+              onAdmin ? { label: 'Пользователи', onClick: onAdmin } : null,
+              { label: 'Выйти', onClick: onLogout, className: 'user-menu-logout' },
+            ]}
+          />
         </div>
 
         <h1>Аккаунт</h1>
@@ -80,6 +110,42 @@ export default function Account({ user, onBack, onLogout }) {
           Вы вошли как <b>{user.username}</b>. Здесь можно сменить пароль для входа в
           дашборд.
         </p>
+
+        <div className="theme-block">
+          <p className="theme-title">Компания</p>
+          {company ? (
+            <>
+              <p className="account-sub">
+                <b>{company.name}</b>. Тариф: {company.plan?.title ?? '—'}.
+                Просканировано репозиториев: {company.used_repos ?? 0} из{' '}
+                {company.plan?.max_repos ?? '—'}.
+              </p>
+              <p className="theme-title account-users-title">
+                Пользователи компании ({company.users.length})
+              </p>
+              <ul className="company-users">
+                {company.users.map((person) => (
+                  <li className="company-user" key={person.id}>
+                    <span className="user-avatar">
+                      {person.username.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="company-user-name">
+                      {person.username}
+                      {person.id === user.id && (
+                        <span className="admin-self">это вы</span>
+                      )}
+                    </span>
+                    <span className="company-user-role">{person.role_title}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="account-sub">
+              {companyError || 'Загружаю данные компании…'}
+            </p>
+          )}
+        </div>
 
         <div className="theme-block">
           <p className="theme-title">Тариф</p>
@@ -122,6 +188,7 @@ export default function Account({ user, onBack, onLogout }) {
           </div>
         </div>
 
+        <p className="theme-title">Смена пароля</p>
         <form className="account-form" onSubmit={handleSubmit}>
           <label className="account-field">
             <span>Текущий пароль</span>
@@ -171,6 +238,7 @@ export default function Account({ user, onBack, onLogout }) {
         {error && <p className="login-error">{error}</p>}
         {done && <p className="account-done">{done}</p>}
       </section>
+      <Footer />
     </div>
   );
 }

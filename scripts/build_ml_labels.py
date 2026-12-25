@@ -84,8 +84,8 @@ def main():
             SELECT DISTINCT ON (p.id) p.project_key AS name, f.content AS sonar
             FROM projects p
             JOIN runs r ON r.project_id = p.id
-            JOIN project_files f ON f.project_id = p.id
-                AND f.run_id = r.run_id AND f.filename = 'sonar_full_data.json'
+            JOIN project_files f ON f.run_id = r.id
+                AND f.filename = 'sonar_full_data.json'
             ORDER BY p.id, r.scanned_at DESC NULLS LAST, r.id DESC
             """
         ).fetchall()

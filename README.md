@@ -152,7 +152,7 @@ docker compose up -d --build db sonarqube api dashboard
 ### 4. Вход в дашборд
 
 Дашборд закрыт авторизацией, пользователи, роли и сессии лежат в PostgreSQL (база `techdebt`).
-Таблицы: `users`, `roles`, `plans`, `subscriptions`, `subscription_repos`, `subscription_access`, `subscription_plan_history`, `sessions`,
+Таблицы: `users`, `roles`, `plans`, `companies`, `company_repos`, `company_access`, `company_plan_history`, `sessions`,
 `audit_log`, `projects`, `runs`, `project_files`, `schedule_settings`, `schedule_repos`. Схему создают SQL-файлы в `db/migrations/`; API применяет их при старте
 и пишет выполненные версии в таблицу `schema_migrations`.
 При первом старте API создаёт одну учётную запись из `.env`:
@@ -196,8 +196,10 @@ docker compose start api
   и назначает тариф (`GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/<id>`);
 - выдаёт и отзывает доступ пользователей к репозиториям
   (`GET /api/admin/repos`, `POST/DELETE /api/admin/repos/<project_key>/access`);
-- история смены тарифов и журнал действий администраторов доступны через API
-  (`GET /api/admin/users/<id>/plan-history`, `GET /api/admin/audit`).
+- создаёт и переименовывает компании, меняет тариф компании
+  (`POST /api/admin/companies`, `PATCH /api/admin/companies/<id>`);
+- смотрит историю смены тарифов (`GET /api/admin/users/<id>/plan-history`)
+  и журнал действий в админ-панели (`GET /api/admin/audit`).
 
 Тарифы заданы в `db/migrations/002_seed_roles_plans.sql`: Free — 1 репозиторий, 0 ₽;
 Starter — 5 репозиториев, 9 900 ₽; Growth — 20 репозиториев, 29 900 ₽. У администратора

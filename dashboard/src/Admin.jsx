@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
+import UserMenu from './UserMenu';
+import Footer from './Footer';
 
 async function apiRequest(url, options = {}) {
   const response = await fetch(url, {
@@ -32,7 +34,82 @@ function formatPrice(value) {
   return `${new Intl.NumberFormat('ru-RU').format(number)} ₽`;
 }
 
-export default function Admin({ user, onBack, onLogout }) {
+function formatDateTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat('ru-RU', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+const AUDIT_ACTION_LABELS = {
+  'user.create': 'Создание пользователя',
+  'user.role': 'Смена роли',
+  'user.plan': 'Смена тарифа пользователя',
+  'user.password_reset': 'Сброс пароля',
+  'user.password_change': 'Смена пароля',
+  'user.delete': 'Удаление пользователя',
+  'plan.create': 'Создание тарифа',
+  'plan.update': 'Изменение тарифа',
+  'plan.delete': 'Удаление тарифа',
+  'company.create': 'Создание компании',
+  'company.update': 'Изменение компании',
+  'repo.access_grant': 'Выдача доступа',
+  'repo.access_revoke': 'Отзыв доступа',
+};
+
+function formatAuditDetails(details) {
+  if (!details || typeof details !== 'object') return '—';
+  const parts = Object.entries(details).map(([key, value]) => {
+    if (value === null || value === undefined) return `${key}: —`;
+    if (typeof value === 'object') return `${key}: ${JSON.stringify(value)}`;
+    return `${key}: ${value}`;
+  });
+  return parts.length > 0 ? parts.join('; ') : '—';
+}
+
+function ColumnHead({ label, filter, onFilter, sort, field, onSort }) {
+  const active = sort.field === field ? sort.dir : '';
+  const icon = active === 'desc' ? '↓' : active === 'asc' ? '↑' : '↕';
+  const nextTitle =
+    active === ''
+      ? 'Сортировать по убыванию'
+      : active === 'desc'
+        ? 'Сортировать по возрастанию'
+        : 'Отменить фильтр и сортировку';
+  const nextDir = active === '' ? 'desc' : active === 'desc' ? 'asc' : '';
+  return (
+    <span className="admin-head-cell">
+      {onFilter && (
+        <input
+          type="search"
+          className="admin-filter-input"
+          value={filter}
+          onChange={(event) => onFilter(event.target.value)}
+          placeholder={label}
+          aria-label={label}
+          size={Math.max(4, label.length)}
+        />
+      )}
+      <button
+        type="button"
+        className={active ? 'admin-sort active' : 'admin-sort'}
+        onClick={() => onSort(field, nextDir)}
+        title={nextTitle}
+        aria-label={`${label}: ${nextTitle}`}
+      >
+        {icon}
+      </button>
+    </span>
+  );
+}
+
+export default function Admin({ user, onHome, onDashboard, onAccount }) {
   const [users, setUsers] = useState([]);
   const [roles, setRoles] = useState([]);
   const [plans, setPlans] = useState([]);
@@ -41,11 +118,97 @@ export default function Admin({ user, onBack, onLogout }) {
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
   const [busy, setBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createPlanOpen, setCreatePlanOpen] = useState(false);
+  const [editingPlanCode, setEditingPlanCode] = useState(null);
+  const [newPlanTitle, setNewPlanTitle] = useState('');
+  const [newPlanMaxRepos, setNewPlanMaxRepos] = useState('');
+  const [newPlanPrice, setNewPlanPrice] = useState('');
+  const [newPlanSegment, setNewPlanSegment] = useState('');
 
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState('user');
   const [newPlan, setNewPlan] = useState('free');
+  const [companies, setCompanies] = useState([]);
+  const [newCompanyId, setNewCompanyId] = useState('');
+  const [newCompanyName, setNewCompanyName] = useState('');
+  const [audit, setAudit] = useState([]);
+  const [companyOpen, setCompanyOpen] = useState(false);
+  const [editingCompany, setEditingCompany] = useState(null);
+  const [companyName, setCompanyName] = useState('');
+  const [companyPlan, setCompanyPlan] = useState('free');
+  const [companyFilters, setCompanyFilters] = useState({
+    name: '',
+    plan: '',
+    users: '',
+  });
+  const [companySort, setCompanySort] = useState({ field: '', dir: '' });
+  const [auditFilters, setAuditFilters] = useState({
+    created: '',
+    actor: '',
+    action: '',
+    target: '',
+    details: '',
+  });
+  const [auditSort, setAuditSort] = useState({ field: '', dir: '' });
+
+  const [userFilters, setUserFilters] = useState({
+    name: '',
+    company: '',
+    role: '',
+    plan: '',
+    created: '',
+    sessions: '',
+  });
+  const [repoFilters, setRepoFilters] = useState({ repo: '', key: '', access: '' });
+  const [userSort, setUserSort] = useState({ field: '', dir: '' });
+  const [repoSort, setRepoSort] = useState({ field: '', dir: '' });
+  const [grantTarget, setGrantTarget] = useState('');
+
+  const setUserFilter = (field, value) =>
+    setUserFilters((prev) => ({ ...prev, [field]: value }));
+  const setRepoFilter = (field, value) =>
+    setRepoFilters((prev) => ({ ...prev, [field]: value }));
+
+  const handleUserSort = (field, nextDir) => {
+    if (nextDir === '') {
+      if (field in userFilters) setUserFilter(field, '');
+      setUserSort({ field: '', dir: '' });
+      return;
+    }
+    setUserSort({ field, dir: nextDir });
+  };
+  const handleRepoSort = (field, nextDir) => {
+    if (nextDir === '') {
+      if (field in repoFilters) setRepoFilter(field, '');
+      setRepoSort({ field: '', dir: '' });
+      return;
+    }
+    setRepoSort({ field, dir: nextDir });
+  };
+
+  const setCompanyFilter = (field, value) =>
+    setCompanyFilters((prev) => ({ ...prev, [field]: value }));
+  const setAuditFilter = (field, value) =>
+    setAuditFilters((prev) => ({ ...prev, [field]: value }));
+
+  const handleCompanySort = (field, nextDir) => {
+    if (nextDir === '') {
+      if (field in companyFilters) setCompanyFilter(field, '');
+      setCompanySort({ field: '', dir: '' });
+      return;
+    }
+    setCompanySort({ field, dir: nextDir });
+  };
+  const handleAuditSort = (field, nextDir) => {
+    if (nextDir === '') {
+      if (field in auditFilters) setAuditFilter(field, '');
+      setAuditSort({ field: '', dir: '' });
+      return;
+    }
+    setAuditSort({ field, dir: nextDir });
+  };
 
   const loadUsers = useCallback(async () => {
     try {
@@ -53,6 +216,9 @@ export default function Admin({ user, onBack, onLogout }) {
       setUsers(data.users || []);
       setRoles(data.roles || []);
       setPlans(data.plans || []);
+      setCompanies(data.companies || []);
+      const auditData = await apiRequest('/api/admin/audit').catch(() => null);
+      if (auditData) setAudit(auditData.entries || []);
       setError('');
     } catch (err) {
       setError(err.message === 'Failed to fetch' ? 'API недоступен' : err.message);
@@ -75,9 +241,242 @@ export default function Admin({ user, onBack, onLogout }) {
     loadRepos();
   }, [loadUsers, loadRepos]);
 
+  useEffect(() => {
+    if (!createOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape' && !busy) setCreateOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [createOpen, busy]);
+
+  function closeCreate() {
+    if (busy) return;
+    setCreateOpen(false);
+    setError('');
+  }
+
+  function closeCreatePlan() {
+    if (busy) return;
+    setCreatePlanOpen(false);
+    setEditingPlanCode(null);
+    setError('');
+  }
+
+  function openCreatePlan() {
+    setNewPlanTitle('');
+    setNewPlanMaxRepos('');
+    setNewPlanPrice('');
+    setNewPlanSegment('');
+    setEditingPlanCode(null);
+    setError('');
+    setCreatePlanOpen(true);
+  }
+
+  function openEditPlan(plan) {
+    setNewPlanTitle(plan.title || '');
+    setNewPlanMaxRepos(String(plan.max_repos ?? ''));
+    setNewPlanPrice(String(plan.price_rub ?? ''));
+    setNewPlanSegment(plan.target_segment || '');
+    setEditingPlanCode(plan.code);
+    setError('');
+    setCreatePlanOpen(true);
+  }
+
   const roleTitle = (code) =>
     roles.find((item) => item.code === code)?.title ||
     (code === 'admin' ? 'Администратор' : 'Пользователь');
+
+  const matchesText = (value, filter) =>
+    !filter || String(value || '').toLowerCase().includes(filter);
+  const userTexts = Object.fromEntries(
+    Object.entries(userFilters).map(([key, value]) => [key, value.trim().toLowerCase()]),
+  );
+  const filteredUsers = users.filter((item) => {
+    const matchesName = matchesText(item.username, userTexts.name);
+    const matchesCompany = matchesText(item.company?.name, userTexts.company);
+    const matchesRole = matchesText(roleTitle(item.role), userTexts.role);
+    const matchesPlan = matchesText(
+      item.role === 'admin' ? 'без тарифа' : item.plan?.title,
+      userTexts.plan,
+    );
+    const matchesCreated = matchesText(formatDate(item.created_at), userTexts.created);
+    const matchesSessions = matchesText(item.active_sessions, userTexts.sessions);
+    return (
+      matchesName &&
+      matchesCompany &&
+      matchesRole &&
+      matchesPlan &&
+      matchesCreated &&
+      matchesSessions
+    );
+  });
+
+  const repoNameText = repoFilters.repo.trim().toLowerCase();
+  const repoKeyText = repoFilters.key.trim().toLowerCase();
+  const repoAccessText = repoFilters.access.trim().toLowerCase();
+  const filteredRepos = repos.filter((project) => {
+    const access = project.access || [];
+    const matchesRepo = [project.repo, project.branch]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+      .includes(repoNameText);
+    const matchesKey = (project.project_key || '')
+      .toLowerCase()
+      .includes(repoKeyText);
+    const accessHaystack = access
+      .map((person) => person.username)
+      .concat(access.length === 0 ? ['только администратор'] : ['есть доступ'])
+      .join(' ')
+      .toLowerCase();
+    const matchesAccess = accessHaystack.includes(repoAccessText);
+    return matchesRepo && matchesKey && matchesAccess;
+  });
+
+  const userSortGetters = {
+    name: (item) => item.username || '',
+    company: (item) => item.company?.name || '',
+    role: (item) => roleTitle(item.role),
+    plan: (item) => (item.role === 'admin' ? '' : item.plan?.title || ''),
+    created: (item) => item.created_at || '',
+    sessions: (item) => Number(item.active_sessions) || 0,
+  };
+  const repoSortGetters = {
+    repo: (project) => project.repo || project.project_key || '',
+    key: (project) => project.project_key || '',
+    access: (project) => (project.access || []).length,
+  };
+  const sortItems = (items, sort, getters) => {
+    if (!sort.field || !getters[sort.field]) return items;
+    const sign = sort.dir === 'desc' ? -1 : 1;
+    const getValue = getters[sort.field];
+    return [...items].sort((a, b) => {
+      const left = getValue(a);
+      const right = getValue(b);
+      if (typeof left === 'number' && typeof right === 'number') {
+        return (left - right) * sign;
+      }
+      return String(left).localeCompare(String(right), 'ru', { numeric: true }) * sign;
+    });
+  };
+  const sortedUsers = sortItems(filteredUsers, userSort, userSortGetters);
+  const sortedRepos = sortItems(filteredRepos, repoSort, repoSortGetters);
+
+  const companyTexts = Object.fromEntries(
+    Object.entries(companyFilters).map(([key, value]) => [
+      key,
+      value.trim().toLowerCase(),
+    ]),
+  );
+  const filteredCompanies = companies.filter((item) => {
+    const haystack = {
+      name: item.name || '',
+      plan: item.plan_title || '',
+      users: item.users_count ?? '',
+    };
+    return Object.entries(companyTexts).every(([key, value]) =>
+      matchesText(haystack[key], value),
+    );
+  });
+  const companySortGetters = {
+    name: (item) => item.name || '',
+    plan: (item) => item.plan_title || '',
+    users: (item) => Number(item.users_count) || 0,
+  };
+  const sortedCompanies = sortItems(
+    filteredCompanies,
+    companySort,
+    companySortGetters,
+  );
+
+  const auditActionTitle = (entry) =>
+    AUDIT_ACTION_LABELS[entry.action] || entry.action || '';
+  const auditTargetText = (entry) =>
+    [entry.target_type, entry.target_id].filter(Boolean).join(' ') || '—';
+  const auditTexts = Object.fromEntries(
+    Object.entries(auditFilters).map(([key, value]) => [
+      key,
+      value.trim().toLowerCase(),
+    ]),
+  );
+  const filteredAudit = audit.filter((entry) => {
+    const haystack = {
+      created: formatDateTime(entry.created_at),
+      actor: entry.actor || '',
+      action: auditActionTitle(entry),
+      target: auditTargetText(entry),
+      details: formatAuditDetails(entry.details),
+    };
+    return Object.entries(auditTexts).every(([key, value]) =>
+      matchesText(haystack[key], value),
+    );
+  });
+  const auditSortGetters = {
+    created: (entry) => entry.created_at || '',
+    actor: (entry) => entry.actor || '',
+    action: (entry) => auditActionTitle(entry),
+    target: (entry) => auditTargetText(entry),
+    details: (entry) => formatAuditDetails(entry.details),
+  };
+  const sortedAudit = sortItems(filteredAudit, auditSort, auditSortGetters);
+
+  function openCreateCompany() {
+    setEditingCompany(null);
+    setCompanyName('');
+    setCompanyPlan(plans[0]?.code || 'free');
+    setError('');
+    setCompanyOpen(true);
+  }
+
+  function openEditCompany(company) {
+    setEditingCompany(company);
+    setCompanyName(company.name || '');
+    setCompanyPlan(company.plan_code || 'free');
+    setError('');
+    setCompanyOpen(true);
+  }
+
+  function closeCompany() {
+    if (busy) return;
+    setCompanyOpen(false);
+    setEditingCompany(null);
+    setError('');
+  }
+
+  async function handleCompanySubmit(event) {
+    event.preventDefault();
+    setError('');
+    setDone('');
+    const name = companyName.trim();
+    if (!name) {
+      setError('Укажите название компании');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (editingCompany) {
+        await apiRequest(`/api/admin/companies/${editingCompany.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ name, plan: companyPlan }),
+        });
+        setDone(`Компания ${name} изменена`);
+      } else {
+        await apiRequest('/api/admin/companies', {
+          method: 'POST',
+          body: JSON.stringify({ name, plan: companyPlan }),
+        });
+        setDone(`Компания ${name} создана`);
+      }
+      setCompanyOpen(false);
+      setEditingCompany(null);
+      await loadUsers();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleCreate(event) {
     event.preventDefault();
@@ -92,6 +491,12 @@ export default function Admin({ user, onBack, onLogout }) {
       return;
     }
     const isAdmin = newRole === 'admin';
+    const useExisting = newCompanyId !== '';
+    const companyName = newCompanyName.trim();
+    if (!useExisting && !companyName) {
+      setError('Укажите название новой компании');
+      return;
+    }
     setBusy(true);
     try {
       await apiRequest('/api/admin/users', {
@@ -100,7 +505,9 @@ export default function Admin({ user, onBack, onLogout }) {
           username: newUsername.trim(),
           password: newPassword,
           role: newRole,
-          plan: isAdmin ? null : newPlan,
+          plan: useExisting || isAdmin ? null : newPlan,
+          company_id: useExisting ? Number(newCompanyId) : null,
+          company_name: useExisting ? null : companyName,
         }),
       });
       setDone(`Пользователь ${newUsername.trim()} создан`);
@@ -108,6 +515,85 @@ export default function Admin({ user, onBack, onLogout }) {
       setNewPassword('');
       setNewRole('user');
       setNewPlan('free');
+      setNewCompanyId('');
+      setNewCompanyName('');
+      setCreateOpen(false);
+      await loadUsers();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreatePlan(event) {
+    event.preventDefault();
+    setError('');
+    setDone('');
+    const title = newPlanTitle.trim();
+    if (!title) {
+      setError('Укажите название тарифа');
+      return;
+    }
+    const maxRepos = Number(newPlanMaxRepos);
+    if (!Number.isInteger(maxRepos) || maxRepos < 0) {
+      setError('Лимит репозиториев должен быть целым числом от 0');
+      return;
+    }
+    const price = Number(newPlanPrice || 0);
+    if (!Number.isInteger(price) || price < 0) {
+      setError('Цена должна быть целым числом от 0');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (editingPlanCode) {
+        await apiRequest(`/api/admin/plans/${encodeURIComponent(editingPlanCode)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title,
+            max_repos: maxRepos,
+            price_rub: price,
+            target_segment: newPlanSegment.trim(),
+          }),
+        });
+        setDone(`Тариф ${title} изменён`);
+      } else {
+        await apiRequest('/api/admin/plans', {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            max_repos: maxRepos,
+            price_rub: price,
+            target_segment: newPlanSegment.trim(),
+          }),
+        });
+        setDone(`Тариф ${title} создан`);
+      }
+      setNewPlanTitle('');
+      setNewPlanMaxRepos('');
+      setNewPlanPrice('');
+      setNewPlanSegment('');
+      setEditingPlanCode(null);
+      setCreatePlanOpen(false);
+      await loadUsers();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeletePlan(plan) {
+    setError('');
+    setDone('');
+    if (!window.confirm(`Удалить тариф ${plan.title}?`)) return;
+    setBusy(true);
+    try {
+      await apiRequest(`/api/admin/plans/${encodeURIComponent(plan.code)}`, {
+        method: 'DELETE',
+      });
+      setDone(`Тариф ${plan.title} удалён`);
       await loadUsers();
     } catch (err) {
       setError(err.message);
@@ -189,6 +675,7 @@ export default function Admin({ user, onBack, onLogout }) {
         { method: 'POST', body: JSON.stringify({ user_id: userId }) },
       );
       setDone('Доступ выдан');
+      setGrantTarget('');
       await loadRepos();
     } catch (err) {
       setError(err.message);
@@ -242,17 +729,26 @@ export default function Admin({ user, onBack, onLogout }) {
     <div className="page">
       <section className="account-card admin-card">
         <div className="account-head">
-          <div className="brand">
+          <button
+            type="button"
+            className="brand brand-home"
+            onClick={onHome}
+            title="На главную страницу"
+          >
             <span className="brand-mark">TD</span>
             <div>
               <p className="brand-name">TechDebtManager</p>
               <p className="brand-sub">SonarQube + Semgrep → GigaChat → React</p>
             </div>
-          </div>
-
-          <button type="button" className="ghost-button" onClick={onBack}>
-            ← К дашборду
           </button>
+
+          <UserMenu
+            user={user}
+            items={[
+              { label: 'Проверка репозиториев', onClick: onDashboard },
+              onAccount ? { label: 'Аккаунт', onClick: onAccount } : null,
+            ]}
+          />
         </div>
 
         <h1>Панель администратора</h1>
@@ -260,8 +756,49 @@ export default function Admin({ user, onBack, onLogout }) {
           Управление пользователями и тарифами. Вы вошли как <b>{user.username}</b>.
         </p>
 
-        <form className="admin-create" onSubmit={handleCreate}>
-          <p className="theme-title">Новый пользователь</p>
+        <div className="admin-toolbar">
+          <button
+            type="button"
+            className="account-submit admin-add-button"
+            onClick={() => setCreateOpen(true)}
+          >
+            Добавить нового пользователя
+          </button>
+        </div>
+
+        <div
+          className={createOpen ? 'overlay open' : 'overlay'}
+          onClick={closeCreate}
+          role="presentation"
+        >
+          <div
+            className="admin-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-create-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="admin-dialog-head">
+              <div>
+                <p className="theme-title">Новый пользователь</p>
+                <h2 id="admin-create-title">Добавить пользователя</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={closeCreate}
+                disabled={busy}
+                aria-label="Закрыть окно"
+              >
+                ×
+              </button>
+            </div>
+            <p className="admin-hint admin-dialog-hint">
+              Логин — от 2 символов, пароль — от 6 символов. Администратору
+              тариф не назначается.
+            </p>
+
+        <form className="admin-create admin-dialog-form" onSubmit={handleCreate}>
           <div className="admin-create-row">
             <label className="account-field">
               <span>Логин</span>
@@ -300,8 +837,42 @@ export default function Admin({ user, onBack, onLogout }) {
               </select>
             </label>
             <label className="account-field">
+              <span>Компания</span>
+              <select
+                value={newCompanyId}
+                onChange={(event) => setNewCompanyId(event.target.value)}
+              >
+                <option value="">— Новая компания —</option>
+                {companies.map((company) => (
+                  <option key={company.id} value={company.id}>
+                    {company.name} ({company.plan_title})
+                  </option>
+                ))}
+              </select>
+            </label>
+            {newCompanyId === '' && (
+              <label className="account-field">
+                <span>Название компании</span>
+                <input
+                  type="text"
+                  value={newCompanyName}
+                  onChange={(event) => setNewCompanyName(event.target.value)}
+                  autoComplete="off"
+                  maxLength={100}
+                  required
+                />
+              </label>
+            )}
+            <label className="account-field">
               <span>Тариф</span>
-              {newRole === 'admin' ? (
+              {newCompanyId !== '' ? (
+                <select value="none" disabled aria-label="Тариф компании">
+                  <option value="none">
+                    {companies.find((item) => String(item.id) === newCompanyId)
+                      ?.plan_title || '—'}
+                  </option>
+                </select>
+              ) : newRole === 'admin' ? (
                 <select value="none" disabled aria-label="Тариф не нужен">
                   <option value="none">без тарифа (админ)</option>
                 </select>
@@ -318,11 +889,24 @@ export default function Admin({ user, onBack, onLogout }) {
                 </select>
               )}
             </label>
+          </div>
+          {error && <p className="login-error">{error}</p>}
+          <div className="admin-dialog-actions">
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={closeCreate}
+              disabled={busy}
+            >
+              Отмена
+            </button>
             <button type="submit" className="account-submit" disabled={busy}>
               {busy ? 'Создаю…' : 'Создать'}
             </button>
           </div>
         </form>
+          </div>
+        </div>
 
         {loading ? (
           <div className="empty empty-loading">
@@ -330,20 +914,84 @@ export default function Admin({ user, onBack, onLogout }) {
             Загружаю пользователей…
           </div>
         ) : (
-          <div className="admin-table">
-            <div className="admin-row admin-row-head">
-              <span>Пользователь</span>
-              <span>Роль</span>
-              <span>Тариф</span>
-              <span>Создан</span>
-              <span>Сессии</span>
-              <span>Действия</span>
-            </div>
-            {users.map((item) => {
+          <>
+          <div className="admin-usage admin-filter-count">
+            показано {filteredUsers.length} из {users.length}
+          </div>
+          <div className="admin-table-wrap">
+          <table className="admin-table">
+            <thead>
+              <tr className="admin-row-head">
+                <th>
+                  <ColumnHead
+                    label="Пользователь"
+                    filter={userFilters.name}
+                    onFilter={(value) => setUserFilter('name', value)}
+                    sort={userSort}
+                    field="name"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>
+                  <ColumnHead
+                    label="Компания"
+                    filter={userFilters.company}
+                    onFilter={(value) => setUserFilter('company', value)}
+                    sort={userSort}
+                    field="company"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>
+                  <ColumnHead
+                    label="Роль"
+                    filter={userFilters.role}
+                    onFilter={(value) => setUserFilter('role', value)}
+                    sort={userSort}
+                    field="role"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>
+                  <ColumnHead
+                    label="Тариф"
+                    filter={userFilters.plan}
+                    onFilter={(value) => setUserFilter('plan', value)}
+                    sort={userSort}
+                    field="plan"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>
+                  <ColumnHead
+                    label="Создан"
+                    filter={userFilters.created}
+                    onFilter={(value) => setUserFilter('created', value)}
+                    sort={userSort}
+                    field="created"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>
+                  <ColumnHead
+                    label="Сессии"
+                    filter={userFilters.sessions}
+                    onFilter={(value) => setUserFilter('sessions', value)}
+                    sort={userSort}
+                    field="sessions"
+                    onSort={handleUserSort}
+                  />
+                </th>
+                <th>Действия</th>
+              </tr>
+            </thead>
+            <tbody>
+            {sortedUsers.map((item) => {
               const self = item.id === user.id;
               const isAdmin = item.role === 'admin';
               return (
-                <div className="admin-row" key={item.id}>
+                <tr key={item.id}>
+                  <td>
                   <span className="admin-name">
                     <span className="user-avatar">
                       {item.username.slice(0, 1).toUpperCase()}
@@ -351,7 +999,9 @@ export default function Admin({ user, onBack, onLogout }) {
                     {item.username}
                     {self && <span className="admin-self">это вы</span>}
                   </span>
-                  <span>
+                  </td>
+                  <td className="admin-company">{item.company?.name || '—'}</td>
+                  <td>
                     <select
                       value={item.role}
                       onChange={(event) => handleRoleChange(item, event.target.value)}
@@ -364,7 +1014,8 @@ export default function Admin({ user, onBack, onLogout }) {
                         </option>
                       ))}
                     </select>
-                  </span>
+                  </td>
+                  <td>
                   <span className="admin-plan-cell">
                     {isAdmin ? (
                       <span className="admin-no-plan">без тарифа</span>
@@ -389,43 +1040,271 @@ export default function Admin({ user, onBack, onLogout }) {
                       </>
                     )}
                   </span>
-                  <span>{formatDate(item.created_at)}</span>
-                  <span>{item.active_sessions}</span>
+                  </td>
+                  <td>{formatDate(item.created_at)}</td>
+                  <td>{item.active_sessions}</td>
+                  <td>
                   <span className="admin-actions">
                     <button
                       type="button"
-                      className="ghost-button"
+                      className="admin-icon-button"
                       onClick={() => handleResetPassword(item)}
                       disabled={busy}
+                      title="Сменить пароль"
+                      aria-label={`Сменить пароль пользователя ${item.username}`}
                     >
-                      Сменить пароль
+                      🔑
                     </button>
                     <button
                       type="button"
-                      className="ghost-button project-remove"
+                      className="admin-icon-button project-remove"
                       onClick={() => handleDelete(item)}
                       disabled={busy || self}
+                      title="Удалить"
+                      aria-label={`Удалить пользователя ${item.username}`}
                     >
-                      Удалить
+                      🗑
                     </button>
                   </span>
-                </div>
+                  </td>
+                </tr>
               );
             })}
+            </tbody>
+          </table>
           </div>
+          {filteredUsers.length === 0 && (
+            <p className="admin-hint">Пользователи не найдены.</p>
+          )}
+          </>
         )}
+
+        <div className="admin-plans">
+          <p className="theme-title">Компании</p>
+          <p className="admin-hint">
+            Тариф назначается компании и действует для всех её сотрудников.
+          </p>
+          <div className="admin-usage admin-filter-count">
+            показано {filteredCompanies.length} из {companies.length}
+          </div>
+          {companies.length === 0 ? (
+            <p className="admin-hint">Компаний пока нет.</p>
+          ) : filteredCompanies.length === 0 ? (
+            <p className="admin-hint">Компании не найдены.</p>
+          ) : (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr className="admin-row-head">
+                    <th>
+                      <ColumnHead
+                        label="Компания"
+                        filter={companyFilters.name}
+                        onFilter={(value) => setCompanyFilter('name', value)}
+                        sort={companySort}
+                        field="name"
+                        onSort={handleCompanySort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Тариф"
+                        filter={companyFilters.plan}
+                        onFilter={(value) => setCompanyFilter('plan', value)}
+                        sort={companySort}
+                        field="plan"
+                        onSort={handleCompanySort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Сотрудники"
+                        filter={companyFilters.users}
+                        onFilter={(value) => setCompanyFilter('users', value)}
+                        sort={companySort}
+                        field="users"
+                        onSort={handleCompanySort}
+                      />
+                    </th>
+                    <th>Действия</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedCompanies.map((company) => (
+                    <tr key={company.id}>
+                      <td>
+                        <b>{company.name}</b>
+                      </td>
+                      <td>
+                        {company.plan_title} — до {company.max_repos} реп.
+                      </td>
+                      <td>{company.users_count}</td>
+                      <td>
+                        <span className="admin-actions">
+                          <button
+                            type="button"
+                            className="admin-icon-button"
+                            onClick={() => openEditCompany(company)}
+                            disabled={busy}
+                            title="Изменить компанию"
+                            aria-label={`Изменить компанию ${company.name}`}
+                          >
+                            ✎
+                          </button>
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="admin-toolbar admin-plan-toolbar">
+            <button
+              type="button"
+              className="account-submit admin-add-button"
+              onClick={openCreateCompany}
+            >
+              Добавить новую компанию
+            </button>
+          </div>
+        </div>
+
+        <div
+          className={companyOpen ? 'overlay open' : 'overlay'}
+          onClick={closeCompany}
+          role="presentation"
+        >
+          <div
+            className="admin-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-company-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="admin-dialog-head">
+              <div>
+                <p className="theme-title">
+                  {editingCompany ? 'Редактирование компании' : 'Новая компания'}
+                </p>
+                <h2 id="admin-company-title">
+                  {editingCompany ? 'Изменить компанию' : 'Добавить компанию'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={closeCompany}
+                disabled={busy}
+                aria-label="Закрыть окно"
+              >
+                ×
+              </button>
+            </div>
+            <form
+              className="admin-create admin-dialog-form"
+              onSubmit={handleCompanySubmit}
+            >
+              <div className="admin-create-row">
+                <label className="account-field">
+                  <span>Название компании</span>
+                  <input
+                    type="text"
+                    value={companyName}
+                    onChange={(event) => setCompanyName(event.target.value)}
+                    autoComplete="off"
+                    maxLength={100}
+                    required
+                  />
+                </label>
+                <label className="account-field">
+                  <span>Тариф</span>
+                  <select
+                    value={companyPlan}
+                    onChange={(event) => setCompanyPlan(event.target.value)}
+                  >
+                    {plans.map((item) => (
+                      <option key={item.code} value={item.code}>
+                        {item.title} — до {item.max_repos} реп.
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {error && <p className="login-error">{error}</p>}
+              <div className="admin-dialog-actions">
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={closeCompany}
+                  disabled={busy}
+                >
+                  Отмена
+                </button>
+                <button type="submit" className="account-submit" disabled={busy}>
+                  {busy
+                    ? 'Сохраняю…'
+                    : editingCompany
+                      ? 'Сохранить'
+                      : 'Создать'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
 
         <div className="admin-plans">
           <p className="theme-title">Доступы к репозиториям</p>
           <p className="admin-hint">
-            Пользователь видит репозитории своей организации (подписки) и те,
-            к которым выдали доступ подписке. Администратор видит все репозитории.
+            Пользователь видит репозитории своей компании и те,
+            к которым выдали доступ компании. Администратор видит все репозитории.
           </p>
+          <div className="admin-usage admin-filter-count">
+            показано {filteredRepos.length} из {repos.length}
+          </div>
           {repos.length === 0 ? (
             <p className="admin-hint">Репозиториев пока нет.</p>
+          ) : filteredRepos.length === 0 ? (
+            <p className="admin-hint">Репозитории не найдены.</p>
           ) : (
-            <div className="repo-access-list">
-              {repos.map((project) => {
+            <div className="admin-table-wrap">
+            <table className="repo-table">
+              <thead>
+                <tr className="repo-row-head">
+                  <th>
+                    <ColumnHead
+                      label="Репозиторий"
+                      filter={repoFilters.repo}
+                      onFilter={(value) => setRepoFilter('repo', value)}
+                      sort={repoSort}
+                      field="repo"
+                      onSort={handleRepoSort}
+                    />
+                  </th>
+                  <th>
+                    <ColumnHead
+                      label="Ключ проекта"
+                      filter={repoFilters.key}
+                      onFilter={(value) => setRepoFilter('key', value)}
+                      sort={repoSort}
+                      field="key"
+                      onSort={handleRepoSort}
+                    />
+                  </th>
+                  <th>
+                    <ColumnHead
+                      label="Доступ"
+                      filter={repoFilters.access}
+                      onFilter={(value) => setRepoFilter('access', value)}
+                      sort={repoSort}
+                      field="access"
+                      onSort={handleRepoSort}
+                    />
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+              {sortedRepos.map((project) => {
                 const access = project.access || [];
                 const candidates = users.filter(
                   (item) =>
@@ -433,18 +1312,28 @@ export default function Admin({ user, onBack, onLogout }) {
                     !access.some((person) => person.user_id === item.id),
                 );
                 return (
-                  <div className="repo-access" key={project.project_key}>
-                    <div className="repo-access-head">
+                  <tr key={project.project_key}>
+                    <td>
+                    <span className="repo-cell-main">
                       <b>{project.repo || project.project_key}</b>
                       {project.branch && (
                         <span className="admin-usage">ветка: {project.branch}</span>
                       )}
-                    </div>
-                    <p className="admin-usage">{project.project_key}</p>
-                    <div className="repo-access-users">
-                      {access.map((person) => (
+                    </span>
+                    </td>
+                    <td className="repo-cell-key">{project.project_key}</td>
+                    <td>
+                    <span className="repo-access-users">
+                      {access.map((person) => {
+                        const personCompany = users.find(
+                          (item) => item.id === person.user_id,
+                        )?.company?.name;
+                        return (
                         <span className="repo-access-chip" key={person.user_id}>
                           {person.username}
+                          {personCompany && (
+                            <span className="admin-usage">{personCompany}</span>
+                          )}
                           {person.owner && <span className="admin-self">владелец</span>}
                           {!person.owner && (
                             <button
@@ -452,80 +1341,333 @@ export default function Admin({ user, onBack, onLogout }) {
                               className="repo-access-remove"
                               onClick={() => handleRevokeAccess(project, person)}
                               disabled={busy}
-                              aria-label={`Забрать доступ у ${person.username}`}
-                              title="Забрать доступ"
+                              aria-label={`Убрать доступ у ${person.username}`}
+                              title="Убрать доступ"
                             >
-                              ×
+                              −
                             </button>
                           )}
                         </span>
-                      ))}
+                        );
+                      })}
                       {access.length === 0 && (
                         <span className="admin-usage">только администратор</span>
                       )}
-                    </div>
-                    {candidates.length > 0 && (
-                      <select
-                        value=""
-                        onChange={(event) =>
-                          handleGrantAccess(project, Number(event.target.value))
+                      <button
+                        type="button"
+                        className="repo-add-button"
+                        onClick={() =>
+                          setGrantTarget(
+                            grantTarget === project.project_key
+                              ? ''
+                              : project.project_key,
+                          )
                         }
-                        disabled={busy}
-                        aria-label={`Дать доступ к ${project.repo || project.project_key}`}
+                        disabled={busy || candidates.length === 0}
+                        aria-label={`Добавить доступ к ${project.repo || project.project_key}`}
+                        title={
+                          candidates.length > 0
+                            ? 'Добавить доступ'
+                            : 'Нет пользователей для доступа'
+                        }
                       >
-                        <option value="">Дать доступ пользователю…</option>
-                        {candidates.map((item) => (
-                          <option key={item.id} value={item.id}>
-                            {item.username}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
+                        +
+                      </button>
+                      {grantTarget === project.project_key && (
+                        <select
+                          className="repo-grant-select"
+                          value=""
+                          onChange={(event) =>
+                            handleGrantAccess(project, Number(event.target.value))
+                          }
+                          disabled={busy}
+                          aria-label={`Пользователь для доступа к ${project.repo || project.project_key}`}
+                        >
+                          <option value="">Выберите пользователя…</option>
+                          {candidates.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.username}
+                              {item.company?.name ? ` — ${item.company.name}` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </span>
+                    </td>
+                  </tr>
                 );
               })}
+              </tbody>
+            </table>
             </div>
           )}
         </div>
 
         <div className="admin-plans">
           <p className="theme-title">Сетка тарифов</p>
-          <div className="admin-plans-table">
-            <div className="admin-plan-row admin-plan-head">
-              <span>Тариф</span>
-              <span>Кол-во репозиториев</span>
-              <span>Цена руб./мес.</span>
-              <span>Целевой сегмент</span>
-            </div>
+          <div className="admin-table-wrap">
+          <table className="admin-plans-table">
+            <thead>
+              <tr className="admin-plan-head">
+                <th>Тариф</th>
+                <th>Кол-во репозиториев</th>
+                <th>Цена руб./мес.</th>
+                <th>Целевой сегмент</th>
+                <th>Действия</th>
+              </tr>
+            </thead>
+            <tbody>
             {plans.map((plan) => (
-              <div className="admin-plan-row" key={plan.code}>
-                <span>
+              <tr key={plan.code}>
+                <td>
                   <b>{plan.title}</b>
+                </td>
+                <td>до {plan.max_repos}</td>
+                <td>{formatPrice(plan.price_rub)}</td>
+                <td>{plan.target_segment}</td>
+                <td>
+                <span className="admin-actions">
+                  <button
+                    type="button"
+                    className="admin-icon-button"
+                    onClick={() => openEditPlan(plan)}
+                    disabled={busy}
+                    title="Изменить"
+                    aria-label={`Изменить тариф ${plan.title}`}
+                  >
+                    ✎
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-icon-button project-remove"
+                    onClick={() => handleDeletePlan(plan)}
+                    disabled={busy}
+                    title="Удалить"
+                    aria-label={`Удалить тариф ${plan.title}`}
+                  >
+                    🗑
+                  </button>
                 </span>
-                <span>до {plan.max_repos}</span>
-                <span>{formatPrice(plan.price_rub)}</span>
-                <span>{plan.target_segment}</span>
-              </div>
+                </td>
+              </tr>
             ))}
+            </tbody>
+          </table>
+          </div>
+          <div className="admin-toolbar admin-plan-toolbar">
+            <button
+              type="button"
+              className="account-submit admin-add-button"
+              onClick={openCreatePlan}
+            >
+              Добавить новый тариф
+            </button>
           </div>
         </div>
 
+        <div
+          className={createPlanOpen ? 'overlay open' : 'overlay'}
+          onClick={closeCreatePlan}
+          role="presentation"
+        >
+          <div
+            className="admin-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-plan-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="admin-dialog-head">
+              <div>
+                <p className="theme-title">
+                  {editingPlanCode ? 'Редактирование тарифа' : 'Новый тариф'}
+                </p>
+                <h2 id="admin-plan-title">
+                  {editingPlanCode ? 'Изменить тариф' : 'Добавить тариф'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={closeCreatePlan}
+                disabled={busy}
+                aria-label="Закрыть окно"
+              >
+                ×
+              </button>
+            </div>
+            <form
+              className="admin-create admin-dialog-form"
+              onSubmit={handleCreatePlan}
+            >
+              <div className="admin-create-row">
+                <label className="account-field">
+                  <span>Название</span>
+                  <input
+                    type="text"
+                    value={newPlanTitle}
+                    onChange={(event) => setNewPlanTitle(event.target.value)}
+                    autoComplete="off"
+                    maxLength={100}
+                    required
+                  />
+                </label>
+                <label className="account-field">
+                  <span>Лимит репозиториев</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={newPlanMaxRepos}
+                    onChange={(event) => setNewPlanMaxRepos(event.target.value)}
+                    required
+                  />
+                </label>
+                <label className="account-field">
+                  <span>Цена, руб./мес.</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={newPlanPrice}
+                    onChange={(event) => setNewPlanPrice(event.target.value)}
+                    required
+                  />
+                </label>
+                <label className="account-field">
+                  <span>Целевой сегмент</span>
+                  <input
+                    type="text"
+                    value={newPlanSegment}
+                    onChange={(event) => setNewPlanSegment(event.target.value)}
+                    autoComplete="off"
+                    maxLength={200}
+                  />
+                </label>
+              </div>
+              {error && <p className="login-error">{error}</p>}
+              <div className="admin-dialog-actions">
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={closeCreatePlan}
+                  disabled={busy}
+                >
+                  Отмена
+                </button>
+                <button type="submit" className="account-submit" disabled={busy}>
+                  {busy
+                    ? 'Сохраняю…'
+                    : editingPlanCode
+                      ? 'Сохранить'
+                      : 'Создать'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div className="admin-plans">
+          <p className="theme-title">Журнал действий</p>
+          <p className="admin-hint">
+            Последние действия администраторов: кто, что и когда сделал.
+          </p>
+          <div className="admin-usage admin-filter-count">
+            показано {filteredAudit.length} из {audit.length}
+          </div>
+          {audit.length === 0 ? (
+            <p className="admin-hint">Записей пока нет.</p>
+          ) : filteredAudit.length === 0 ? (
+            <p className="admin-hint">Записи не найдены.</p>
+          ) : (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr className="admin-row-head">
+                    <th>
+                      <ColumnHead
+                        label="Дата"
+                        filter={auditFilters.created}
+                        onFilter={(value) => setAuditFilter('created', value)}
+                        sort={auditSort}
+                        field="created"
+                        onSort={handleAuditSort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Администратор"
+                        filter={auditFilters.actor}
+                        onFilter={(value) => setAuditFilter('actor', value)}
+                        sort={auditSort}
+                        field="actor"
+                        onSort={handleAuditSort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Действие"
+                        filter={auditFilters.action}
+                        onFilter={(value) => setAuditFilter('action', value)}
+                        sort={auditSort}
+                        field="action"
+                        onSort={handleAuditSort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Объект"
+                        filter={auditFilters.target}
+                        onFilter={(value) => setAuditFilter('target', value)}
+                        sort={auditSort}
+                        field="target"
+                        onSort={handleAuditSort}
+                      />
+                    </th>
+                    <th>
+                      <ColumnHead
+                        label="Подробности"
+                        filter={auditFilters.details}
+                        onFilter={(value) => setAuditFilter('details', value)}
+                        sort={auditSort}
+                        field="details"
+                        onSort={handleAuditSort}
+                      />
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedAudit.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{formatDateTime(entry.created_at)}</td>
+                      <td>{entry.actor || '—'}</td>
+                      <td>{auditActionTitle(entry)}</td>
+                      <td>{auditTargetText(entry)}</td>
+                      <td className="admin-usage">
+                        {formatAuditDetails(entry.details)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
         <p className="admin-hint">
-          Тариф ограничивает число репозиториев, которые подписка может
+          Тариф ограничивает число репозиториев, которые компания может
           просканировать. Повторная проверка того же репозитория место не занимает.
           Чтобы проверить новый репозиторий при заполненном лимите, удалите старый
           проект. У администратора тарифа нет, лимит на него не действует.
         </p>
 
-        {error && <p className="login-error">{error}</p>}
+        {!createOpen && !createPlanOpen && !companyOpen && error && (
+          <p className="login-error">{error}</p>
+        )}
         {done && <p className="account-done">{done}</p>}
 
-        <div className="account-actions">
-          <button type="button" className="ghost-button" onClick={onLogout}>
-            Выйти из аккаунта
-          </button>
-        </div>
       </section>
+      <Footer />
     </div>
   );
 }

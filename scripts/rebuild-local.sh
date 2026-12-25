@@ -45,10 +45,15 @@ docker build -q -t techdebtmanager-dashboard:latest "$BUILD_DIR/dashboard"
 echo "[3/3] Образ api"
 mkdir -p "$BUILD_DIR/api"
 cp main.py api.py auth.py priority_ml.py "$BUILD_DIR/api/"
+cp -r db "$BUILD_DIR/api/"
+if [ -d tests ]; then cp -r tests "$BUILD_DIR/api/"; fi
 cat > "$BUILD_DIR/api/Dockerfile" <<'EOF'
 FROM techdebtmanager-pipeline:latest
 WORKDIR /app
 COPY main.py api.py auth.py ./
+RUN rm -rf /app/tests /app/db
+COPY db ./db
+COPY tests ./tests
 EOF
 docker build -q -t techdebtmanager-pipeline:latest "$BUILD_DIR/api"
 
