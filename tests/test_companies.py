@@ -47,6 +47,12 @@ class CompaniesTest(unittest.TestCase):
         )
         limits = {item["code"]: item["max_repos"] for item in plans}
         self.assertEqual(limits, {"free": 1, "starter": 5, "growth": 20})
+        self.assertTrue(all(not item["admin_only"] for item in plans))
+
+        all_plans = auth.list_plans(include_admin=True)
+        admin_plan = next(item for item in all_plans if item["code"] == "admin")
+        self.assertTrue(admin_plan["admin_only"])
+        self.assertTrue(admin_plan["unlimited"])
 
     def test_schema_constraints(self):
         with auth.connect() as db:
@@ -97,7 +103,7 @@ class CompaniesTest(unittest.TestCase):
             ),
             0,
         )
-    def test_admin_has_company_but_no_plan(self):
+    def test_admin_has_hidden_unlimited_plan(self):
         with auth.connect() as db:
             admin = db.execute(
                 "SELECT u.id, u.company_id, p.code AS plan_code"
@@ -108,14 +114,17 @@ class CompaniesTest(unittest.TestCase):
             ).fetchone()
         self.assertIsNotNone(admin)
         self.assertIsNotNone(admin["company_id"])
-        self.assertEqual(admin["plan_code"], "free")
+        self.assertEqual(admin["plan_code"], "admin")
 
         info = auth.get_user(admin["id"])
-        self.assertNotIn("plan", info)
+        self.assertEqual(info["plan"]["code"], "admin")
+        self.assertTrue(info["plan"]["unlimited"])
         listed = next(
             item for item in auth.list_users() if item["id"] == admin["id"]
         )
-        self.assertNotIn("plan", listed)
+        self.assertEqual(listed["plan"]["code"], "admin")
+        visible = [item["code"] for item in auth.list_plans()]
+        self.assertNotIn("admin", visible)
 
     # --- Создание, смена тарифа, общие компании ---
 
@@ -141,9 +150,11 @@ class CompaniesTest(unittest.TestCase):
         self.assertEqual(history["plan_code"], "starter")
         self.assertEqual(user["plan"]["code"], "starter")
 
-    def test_admin_create_gets_free_company(self):
+    def test_admin_create_gets_admin_plan(self):
         user = self._create_user("admin", role="admin")
-        self.assertIsNone(user["plan"])
+        self.assertEqual(user["plan"]["code"], "admin")
+        self.assertTrue(user["plan"]["unlimited"])
+        self.assertTrue(user["plan"]["admin_only"])
         with auth.connect() as db:
             sub = db.execute(
                 "SELECT s.id, p.code AS plan_code"
@@ -154,7 +165,7 @@ class CompaniesTest(unittest.TestCase):
                 (user["id"],),
             ).fetchone()
         self.assertIsNotNone(sub)
-        self.assertEqual(sub["plan_code"], "free")
+        self.assertEqual(sub["plan_code"], "admin")
 
     def test_plan_change_updates_company_and_history(self):
         user = self._create_user("plan", plan="free")
@@ -196,24 +207,27 @@ class CompaniesTest(unittest.TestCase):
             2,
         )
 
-        # Роль меняется, компания остаётся.
+        # Администратор получает свою компанию с тарифом «admin».
         auth.update_user_role(member["id"], "admin")
+        admin_info = auth.get_user(member["id"])
+        self.assertEqual(admin_info["plan"]["code"], "admin")
+        self.assertTrue(admin_info["plan"]["unlimited"])
         with auth.connect() as db:
             after = db.execute(
                 "SELECT company_id FROM users WHERE id = %s",
                 (member["id"],),
             ).fetchone()["company_id"]
-        self.assertEqual(after, shared_id)
-        self.assertNotIn("plan", auth.get_user(member["id"]))
+        self.assertNotEqual(after, shared_id)
 
+        # Бывший администратор уходит из админ-компании на Free.
         auth.update_user_role(member["id"], "user")
-        self.assertEqual(auth.get_user(member["id"])["plan"]["code"], "starter")
+        self.assertEqual(auth.get_user(member["id"])["plan"]["code"], "free")
         with auth.connect() as db:
             after = db.execute(
                 "SELECT company_id FROM users WHERE id = %s",
                 (member["id"],),
             ).fetchone()["company_id"]
-        self.assertEqual(after, shared_id)
+        self.assertNotEqual(after, shared_id)
 
         # Удаление участника не удаляет общую компанию.
         auth.delete_user(member["id"])
@@ -345,6 +359,57 @@ class CompaniesTest(unittest.TestCase):
             ),
             0,
         )
+
+    def test_admin_plan_only_for_admins(self):
+        admin = self._create_user("adm_only", role="admin")
+        regular = self._create_user("reg_only", plan="starter")
+
+        # Обычному пользователю админ-тариф не назначить.
+        with self.assertRaises(ValueError):
+            auth.update_user_plan(regular["id"], "admin")
+        with self.assertRaises(ValueError):
+            auth.create_user(_name("bad"), "secret123", role="user", plan="admin")
+        with self.assertRaises(ValueError):
+            auth.create_company(_name("badcomp"), "admin")
+        company = auth.create_company(_name("comp_admin"), "starter")
+        company_id = company["id"]
+        try:
+            with self.assertRaises(ValueError):
+                auth.update_company(company_id, plan="admin")
+            # В компанию администратора нельзя добавить обычного пользователя.
+            with self.assertRaises(ValueError):
+                auth.create_user(
+                    _name("join"), "secret123", role="user",
+                    company_id=admin["company"]["id"],
+                )
+            # Администратору нельзя назначить обычную компанию.
+            with self.assertRaises(ValueError):
+                auth.create_user(
+                    _name("join"), "secret123", role="admin",
+                    company_id=company_id,
+                )
+        finally:
+            with auth.connect() as db:
+                db.execute(
+                    "DELETE FROM companies WHERE id = %s AND NOT EXISTS ("
+                    " SELECT 1 FROM users u WHERE u.company_id = companies.id)",
+                    (company_id,),
+                )
+
+        # Админ-тариф нельзя изменить или удалить.
+        with self.assertRaises(ValueError):
+            auth.update_plan("admin", "X", 1, 0, "")
+        with self.assertRaises(ValueError):
+            auth.delete_plan("admin")
+
+        # Смена роли на администратора и обратно сама меняет тариф.
+        auth.update_user_role(regular["id"], "admin")
+        self.assertEqual(auth.get_user(regular["id"])["plan"]["code"], "admin")
+        auth.update_user_role(regular["id"], "user")
+        self.assertEqual(auth.get_user(regular["id"])["plan"]["code"], "free")
+
+        # Администратору тариф автоматический: менять его нельзя.
+        self.assertIsNone(auth.update_user_plan(admin["id"], "starter"))
 
     def test_admin_manages_companies(self):
         name = _name("comp")

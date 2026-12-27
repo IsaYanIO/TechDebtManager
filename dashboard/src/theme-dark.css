@@ -328,6 +328,11 @@ outline-color: rgba(167, 139, 250, 0.65);
   background: rgba(16, 11, 32, 0.95);
 }
 
+:root[data-theme="dark"] .check-form label.check-option input[type="checkbox"] {
+  accent-color: #a78bfa;
+  background: transparent;
+}
+
 :root[data-theme="dark"] .icon-button {
 color: #a49dc9;
   background: rgba(255, 255, 255, 0.05);

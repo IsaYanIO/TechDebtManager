@@ -905,6 +905,30 @@
   gap: 16px;
 }
 
+.check-form label.check-option {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.check-form label.check-option input[type="checkbox"] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  padding: 0;
+  accent-color: #6d28d9;
+  cursor: pointer;
+}
+
+.check-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .check-form label {
   display: flex;
   flex-direction: column;
@@ -2357,7 +2381,6 @@
 /* Своя палитра: карточка тёмная в обеих темах, поэтому цвета текста и
    поверхностей заданы здесь, а не через переменные страницы. */
 .admin-card {
-  max-width: 1120px;
   --admin-surface: rgba(255, 255, 255, 0.06);
   --admin-surface-hover: rgba(255, 255, 255, 0.1);
   --admin-border: rgba(167, 139, 250, 0.26);
@@ -3624,4 +3647,221 @@
     width: 36px;
     height: 36px;
   }
+}
+
+/* ---------- Пагинация списков админки ---------- */
+
+.admin-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.admin-pagination-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-page-button {
+  padding: 6px 12px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: var(--admin-surface);
+  color: var(--admin-text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.admin-page-button:hover:not(:disabled) {
+  border-color: #a78bfa;
+}
+
+.admin-page-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.admin-page-size {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--admin-text);
+  font: inherit;
+  white-space: nowrap;
+}
+
+.admin-page-size select {
+  padding: 5px 8px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: var(--admin-surface);
+  color: var(--admin-text);
+  font: inherit;
+}
+
+/* ---------- Маркетинговые блоки главной ---------- */
+
+.landing-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 24px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #f3e8ff;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+}
+
+.landing-trust {
+  margin-top: 16px;
+  font-size: 13px;
+  color: rgba(244, 243, 255, 0.72);
+}
+
+.landing-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 16px;
+}
+
+.compare-card {
+  padding: 22px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 40px -34px rgba(23, 17, 51, 0.6);
+}
+
+.compare-card-good {
+  border-color: #a855f7;
+  box-shadow: 0 24px 50px -34px rgba(109, 40, 217, 0.6);
+}
+
+.compare-card h3 {
+  margin: 0 0 14px;
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+.compare-card ul {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.compare-card li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.compare-card-good li {
+  color: var(--text);
+}
+
+.compare-mark {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 999px;
+}
+
+.compare-mark.before {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.12);
+}
+
+.compare-mark.after {
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.14);
+}
+
+.landing-audience {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 16px;
+}
+
+.landing-audience-card {
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 40px -34px rgba(23, 17, 51, 0.6);
+}
+
+.landing-audience-card h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+
+.landing-audience-card p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.landing-faq {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.faq-item {
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.faq-item summary {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+}
+
+.faq-item summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-item summary::after {
+  content: '+';
+  float: right;
+  margin-left: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.faq-item[open] summary::after {
+  content: '−';
+}
+
+.faq-item p {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
 }

@@ -41,11 +41,14 @@ PLANS = (
 )
 PLAN_CODES = tuple(code for code, *_rest in PLANS)
 DEFAULT_PLAN = "free"
+# Скрытый безлимитный тариф администраторов. Его видит только администратор.
+ADMIN_PLAN = "admin"
 
 # Поля тарифа в SELECT-запросах пользователей.
 PLAN_SELECT = (
     "p.code AS plan_code, p.title AS plan_title, p.max_repos AS plan_max_repos,"
-    " p.price_rub AS plan_price_rub, p.target_segment AS plan_target_segment"
+    " p.price_rub AS plan_price_rub, p.target_segment AS plan_target_segment,"
+    " p.admin_only AS plan_admin_only, p.unlimited AS plan_unlimited"
 )
 PLAN_JOIN = (
     "LEFT JOIN companies co ON co.id = u.company_id"
@@ -102,6 +105,14 @@ def _role_id(db, code):
     return row["id"] if row else None
 
 
+def _plan_row(db, code):
+    """Строка тарифа: id, код, только для админов и безлимит."""
+    return db.execute(
+        "SELECT id, code, admin_only, unlimited FROM plans WHERE code = %s",
+        (code,),
+    ).fetchone()
+
+
 def _plan_id(db, code):
     row = db.execute("SELECT id FROM plans WHERE code = %s", (code,)).fetchone()
     return row["id"] if row else None
@@ -118,6 +129,8 @@ def _plan_fields(row):
             "max_repos": row["plan_max_repos"],
             "price_rub": row["plan_price_rub"],
             "target_segment": row["plan_target_segment"],
+            "unlimited": bool(row.get("plan_unlimited")),
+            "admin_only": bool(row.get("plan_admin_only")),
         }
     }
 
@@ -135,9 +148,8 @@ def _user_dict(row):
             "id": row["company_id"],
             "name": row["company_name"],
         }
-    # У администратора компания есть, но тариф ему не назначается.
-    if row["role"] != "admin":
-        result.update(_plan_fields(row))
+    # У администратора личная компания с безлимитным тарифом «admin».
+    result.update(_plan_fields(row))
     if row.get("used_repos") is not None:
         result["used_repos"] = row["used_repos"]
     return result
@@ -277,28 +289,6 @@ def count_users():
             return db.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
 
 
-def public_stats():
-    """Открытые счётчики для главной страницы: без персональных данных."""
-    with _lock:
-        with connect() as db:
-            row = db.execute(
-                "SELECT"
-                " (SELECT COUNT(*) FROM users) AS users,"
-                " (SELECT COUNT(*) FROM companies) AS companies,"
-                " (SELECT COUNT(*) FROM projects WHERE NOT hidden) AS projects,"
-                " (SELECT COUNT(*) FROM runs) AS checks,"
-                " (SELECT COALESCE(SUM(lr.issues), 0) FROM projects p"
-                "   JOIN LATERAL ("
-                "     SELECT r.issues FROM runs r WHERE r.project_id = p.id"
-                "     ORDER BY r.scanned_at DESC NULLS LAST, r.id DESC LIMIT 1"
-                "   ) lr ON TRUE WHERE NOT p.hidden) AS issues"
-            ).fetchone()
-    return {
-        key: int(row[key] or 0)
-        for key in ("users", "companies", "projects", "checks", "issues")
-    }
-
-
 def user_company(company_id):
     """Компания пользователя и её сотрудники для страницы «Аккаунт»."""
     if company_id is None:
@@ -308,7 +298,8 @@ def user_company(company_id):
             row = db.execute(
                 "SELECT c.id, c.name, p.code AS plan_code, p.title AS plan_title,"
                 " p.max_repos AS max_repos, p.price_rub AS price_rub,"
-                " p.target_segment AS target_segment"
+                " p.target_segment AS target_segment,"
+                " p.admin_only AS admin_only, p.unlimited AS unlimited"
                 " FROM companies c JOIN plans p ON p.id = c.plan_id"
                 " WHERE c.id = %s",
                 (company_id,),
@@ -337,6 +328,8 @@ def user_company(company_id):
             "max_repos": row["max_repos"],
             "price_rub": row["price_rub"],
             "target_segment": row["target_segment"],
+            "admin_only": bool(row["admin_only"]),
+            "unlimited": bool(row["unlimited"]),
         },
         "used_repos": used or 0,
         "users": [
@@ -883,13 +876,18 @@ def _clean_plan(plan):
     return plan
 
 
-def list_plans():
+def list_plans(include_admin=False):
+    """Тарифы. Скрытый тариф администраторов отдаётся только по запросу админа."""
+    query = (
+        "SELECT code, title, max_repos, price_rub, target_segment,"
+        " admin_only, unlimited FROM plans"
+    )
+    if not include_admin:
+        query += " WHERE NOT admin_only"
+    query += " ORDER BY price_rub, id"
     with _lock:
         with connect() as db:
-            rows = db.execute(
-                "SELECT code, title, max_repos, price_rub, target_segment"
-                " FROM plans ORDER BY price_rub, id"
-            ).fetchall()
+            rows = db.execute(query).fetchall()
     return [
         {
             "code": row["code"],
@@ -897,6 +895,8 @@ def list_plans():
             "max_repos": row["max_repos"],
             "price_rub": row["price_rub"],
             "target_segment": row["target_segment"],
+            "admin_only": bool(row["admin_only"]),
+            "unlimited": bool(row["unlimited"]),
         }
         for row in rows
     ]
@@ -1017,6 +1017,13 @@ def update_plan(code, title, max_repos, price_rub=0, target_segment="", actor_id
         raise ValueError("Целевой сегмент длиннее 200 символов")
     with _lock:
         with connect() as db:
+            current = db.execute(
+                "SELECT admin_only FROM plans WHERE code = %s", (code,)
+            ).fetchone()
+            if current is None:
+                raise ValueError("Тариф не найден")
+            if current["admin_only"]:
+                raise ValueError("Тариф администратора изменить нельзя")
             row = db.execute(
                 "UPDATE plans SET title = %s, max_repos = %s, price_rub = %s,"
                 " target_segment = %s WHERE code = %s"
@@ -1047,10 +1054,12 @@ def delete_plan(code, actor_id=None):
     with _lock:
         with connect() as db:
             row = db.execute(
-                "SELECT id, title FROM plans WHERE code = %s", (code,)
+                "SELECT id, title, admin_only FROM plans WHERE code = %s", (code,)
             ).fetchone()
             if row is None:
                 raise ValueError("Тариф не найден")
+            if row["admin_only"]:
+                raise ValueError("Тариф администратора удалить нельзя")
             if code == DEFAULT_PLAN:
                 raise ValueError("Базовый тариф Free удалить нельзя")
             companies = db.execute(
@@ -1083,34 +1092,55 @@ def create_user(
     username, password, role="user", plan=None, actor_id=None,
     company_id=None, company_name=None,
 ):
-    """Создаёт пользователя. Компания — существующая или новая с названием."""
+    """Создаёт пользователя. Компания — существующая или новая с названием.
+
+    Администратор всегда получает личную компанию со скрытым безлимитным
+    тарифом «admin». Обычному пользователю этот тариф назначить нельзя.
+    """
     username = (username or "").strip()
     if not is_valid_username(username):
         raise ValueError("Логин: 2–50 символов, буквы, цифры и _ . - @")
     role = _clean_role(role)
-    plan_given = plan is not None
-    plan_code = None if role == "admin" else _clean_plan(plan)
     with _lock:
         with connect() as db:
             role_id = _role_id(db, role)
-            if company_id is not None:
-                if plan_given:
+            if role == "admin":
+                if company_id is not None:
+                    raise ValueError("Администратор получает личную компанию")
+                admin_plan = _plan_row(db, ADMIN_PLAN)
+                if admin_plan is None:
+                    raise ValueError("Не найден тариф администратора")
+                company_plan_id = admin_plan["id"]
+                company_id = _create_company(
+                    db, company_name or username, company_plan_id
+                )
+                new_company = True
+            elif company_id is not None:
+                if plan is not None:
                     raise ValueError("Тариф задаётся для новой компании")
                 exists = db.execute(
-                    "SELECT id FROM companies WHERE id = %s", (company_id,)
+                    "SELECT c.id, p.admin_only FROM companies c"
+                    " JOIN plans p ON p.id = c.plan_id WHERE c.id = %s",
+                    (company_id,),
                 ).fetchone()
                 if exists is None:
                     raise ValueError("Компания не найдена")
+                if exists["admin_only"]:
+                    raise ValueError(
+                        "В компанию администратора нельзя добавить пользователя"
+                    )
+                company_plan_id = None
                 new_company = False
             else:
-                company_plan_id = (
-                    _plan_id(db, plan_code) if plan_code
-                    else _plan_id(db, DEFAULT_PLAN)
-                )
-                if company_plan_id is None:
+                plan_code = _clean_plan(plan)
+                company_plan = _plan_row(db, plan_code)
+                if company_plan is None:
+                    raise ValueError(f"Неизвестный тариф: {plan_code}")
+                if company_plan["admin_only"]:
                     raise ValueError(
-                        f"Неизвестный тариф: {plan_code or DEFAULT_PLAN}"
+                        "Тариф администратора можно назначить только администратору"
                     )
+                company_plan_id = company_plan["id"]
                 company_id = _create_company(
                     db, company_name or username, company_plan_id
                 )
@@ -1143,21 +1173,19 @@ def create_user(
                 {
                     "username": row["username"],
                     "role": role,
-                    "plan": plan_code or company["plan_code"],
+                    "plan": company["plan_code"],
                     "company_id": company_id,
                     "company_name": company["name"],
                 },
             )
-    plan_info = None
-    if role != "admin":
-        plan_info = next(
-            (
-                p
-                for p in list_plans()
-                if p["code"] == company["plan_code"]
-            ),
-            None,
-        )
+    plan_info = next(
+        (
+            p
+            for p in list_plans(include_admin=True)
+            if p["code"] == company["plan_code"]
+        ),
+        None,
+    )
     return {
         "id": row["id"],
         "username": row["username"],
@@ -1165,7 +1193,6 @@ def create_user(
         "plan": plan_info,
         "company": {"id": company_id, "name": company["name"]},
     }
-
 
 def set_credentials(username, password, role="admin"):
     """Создаёт администратора при первом запуске или обновляет его пароль."""
@@ -1290,22 +1317,13 @@ def list_companies():
             rows = db.execute(
                 "SELECT c.id, c.name, p.code AS plan_code,"
                 " p.title AS plan_title, p.max_repos AS max_repos,"
+                " p.admin_only AS admin_only, p.unlimited AS unlimited,"
                 " (SELECT COUNT(*) FROM users u"
                 "  WHERE u.company_id = c.id) AS users_count"
                 " FROM companies c JOIN plans p ON p.id = c.plan_id"
                 " ORDER BY c.id"
             ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "name": row["name"],
-            "plan_code": row["plan_code"],
-            "plan_title": row["plan_title"],
-            "max_repos": row["max_repos"],
-            "users_count": row["users_count"],
-        }
-        for row in rows
-    ]
+    return [_company_row_to_dict(row) for row in rows]
 
 
 def _company_row_to_dict(row):
@@ -1315,6 +1333,8 @@ def _company_row_to_dict(row):
         "plan_code": row["plan_code"],
         "plan_title": row["plan_title"],
         "max_repos": row["max_repos"],
+        "admin_only": bool(row.get("admin_only")),
+        "unlimited": bool(row.get("unlimited")),
         "users_count": row["users_count"],
     }
 
@@ -1322,6 +1342,7 @@ def _company_row_to_dict(row):
 _COMPANY_SELECT = (
     "SELECT c.id, c.name, p.code AS plan_code,"
     " p.title AS plan_title, p.max_repos AS max_repos,"
+    " p.admin_only AS admin_only, p.unlimited AS unlimited,"
     " (SELECT COUNT(*) FROM users u"
     "  WHERE u.company_id = c.id) AS users_count"
     " FROM companies c JOIN plans p ON p.id = c.plan_id"
@@ -1344,9 +1365,14 @@ def create_company(name, plan=None, actor_id=None):
     plan_code = _clean_plan(plan)
     with _lock:
         with connect() as db:
-            plan_id = _plan_id(db, plan_code)
-            if plan_id is None:
+            plan_row = _plan_row(db, plan_code)
+            if plan_row is None:
                 raise ValueError(f"Неизвестный тариф: {plan_code}")
+            if plan_row["admin_only"]:
+                raise ValueError(
+                    "Тариф администратора назначается только администратору"
+                )
+            plan_id = plan_row["id"]
             company_id = _create_company(db, name, plan_id)
             _remember_plan(db, company_id, plan_id, actor_id)
             _audit(
@@ -1367,7 +1393,8 @@ def update_company(company_id, name=None, plan=None, actor_id=None):
     with _lock:
         with connect() as db:
             row = db.execute(
-                "SELECT c.id, c.name, c.plan_id, p.code AS plan_code"
+                "SELECT c.id, c.name, c.plan_id, p.code AS plan_code,"
+                " p.admin_only AS admin_only"
                 " FROM companies c JOIN plans p ON p.id = c.plan_id"
                 " WHERE c.id = %s",
                 (company_id,),
@@ -1376,9 +1403,16 @@ def update_company(company_id, name=None, plan=None, actor_id=None):
                 raise ValueError("Компания не найдена")
             plan_id = row["plan_id"]
             if new_plan is not None and new_plan != row["plan_code"]:
-                plan_id = _plan_id(db, new_plan)
-                if plan_id is None:
+                if row["admin_only"]:
+                    raise ValueError("Тариф администратора изменить нельзя")
+                plan_row = _plan_row(db, new_plan)
+                if plan_row is None:
                     raise ValueError(f"Неизвестный тариф: {new_plan}")
+                if plan_row["admin_only"]:
+                    raise ValueError(
+                        "Тариф администратора назначается только администратору"
+                    )
+                plan_id = plan_row["id"]
             final_name = new_name if new_name is not None else row["name"]
             changed = final_name != row["name"] or plan_id != row["plan_id"]
             if changed:
@@ -1432,8 +1466,7 @@ def list_users():
             "active_sessions": row["active_sessions"],
             "used_repos": row["used_repos"],
         }
-        if row["role"] != "admin":
-            item.update(_plan_fields(row))
+        item.update(_plan_fields(row))
         result.append(item)
     return result
 
@@ -1463,34 +1496,70 @@ def count_admins():
 
 
 def update_user_role(user_id, role, actor_id=None):
-    """Меняет роль. Админ без тарифа; пользователь при смене роли получает Free."""
+    """Меняет роль. Администратор получает личную компанию с тарифом «admin»,
+    обычный пользователь — без админ-тарифа."""
     role = _clean_role(role)
     with _lock:
         with connect() as db:
             before = db.execute(
-                "SELECT r.code AS role, s.plan_id FROM users u"
-                " JOIN roles r ON r.id = u.role_id"
+                "SELECT u.username, r.code AS role, u.company_id,"
+                " p.admin_only AS company_admin_only"
+                " FROM users u JOIN roles r ON r.id = u.role_id"
                 " LEFT JOIN companies s ON s.id = u.company_id"
+                " LEFT JOIN plans p ON p.id = s.plan_id"
                 " WHERE u.id = %s",
                 (user_id,),
             ).fetchone()
-            role_id = _role_id(db, role)
-            # Компания сохраняется при любой роли: без компании пользователь
-            # не остаётся, а ограничения тарифа администратора не касаются.
-            plan_id = before["plan_id"] if before else None
-            if plan_id is None:
-                plan_id = _plan_id(db, DEFAULT_PLAN)
-            row = db.execute(
-                "UPDATE users SET role_id = %s, updated_at = now()"
-                " WHERE id = %s RETURNING id, username",
-                (role_id, user_id),
-            ).fetchone()
-            if row is None:
+            if before is None:
                 return None
-            company_id = _ensure_company(
-                db, row["id"], row["username"], plan_id
+            role_id = _role_id(db, role)
+            db.execute(
+                "UPDATE users SET role_id = %s, updated_at = now()"
+                " WHERE id = %s",
+                (role_id, user_id),
             )
-            if before is not None and before["role"] != role:
+            company_id = before["company_id"]
+            old_company_id = company_id
+            if role == "admin" and not before["company_admin_only"]:
+                admin_plan = _plan_row(db, ADMIN_PLAN)
+                if admin_plan is None:
+                    raise ValueError("Не найден тариф администратора")
+                company_id = _create_company(
+                    db, before["username"], admin_plan["id"]
+                )
+                db.execute(
+                    "UPDATE users SET company_id = %s WHERE id = %s",
+                    (company_id, user_id),
+                )
+                _remember_plan(db, company_id, admin_plan["id"], actor_id)
+            elif role != "admin" and before["company_admin_only"]:
+                free_plan = _plan_row(db, DEFAULT_PLAN)
+                company_id = _create_company(
+                    db, before["username"], free_plan["id"]
+                )
+                db.execute(
+                    "UPDATE users SET company_id = %s WHERE id = %s",
+                    (company_id, user_id),
+                )
+                _remember_plan(db, company_id, free_plan["id"], actor_id)
+            elif company_id is None:
+                default_plan = _plan_row(db, DEFAULT_PLAN)
+                company_id = _create_company(
+                    db, before["username"], default_plan["id"]
+                )
+                db.execute(
+                    "UPDATE users SET company_id = %s WHERE id = %s",
+                    (company_id, user_id),
+                )
+                _remember_plan(db, company_id, default_plan["id"], actor_id)
+            # Личная компания со старым тарифом без участников не нужна.
+            if old_company_id is not None and old_company_id != company_id:
+                db.execute(
+                    "DELETE FROM companies s WHERE s.id = %s AND NOT EXISTS ("
+                    " SELECT 1 FROM users u WHERE u.company_id = s.id)",
+                    (old_company_id,),
+                )
+            if before["role"] != role:
                 _audit(
                     db,
                     actor_id,
@@ -1499,26 +1568,33 @@ def update_user_role(user_id, role, actor_id=None):
                     user_id,
                     {"from": before["role"], "to": role},
                 )
-            if before is not None and before["plan_id"] != plan_id:
-                _remember_plan(db, company_id, plan_id, actor_id)
-    return {"id": row["id"], "username": row["username"], "role": role}
-
+    return {"id": user_id, "username": before["username"], "role": role}
 
 def update_user_plan(user_id, plan, actor_id=None):
     plan = _clean_plan(plan)
     with _lock:
         with connect() as db:
-            plan_id = _plan_id(db, plan)
-            if plan_id is None:
+            plan_row = _plan_row(db, plan)
+            if plan_row is None:
                 raise ValueError(f"Неизвестный тариф: {plan}")
+            if plan_row["admin_only"]:
+                raise ValueError(
+                    "Тариф администратора можно назначить только администратору"
+                )
+            plan_id = plan_row["id"]
             row = db.execute(
-                "SELECT u.id, u.username, r.code AS role, s.plan_id AS current_plan_id"
+                "SELECT u.id, u.username, r.code AS role,"
+                " s.plan_id AS current_plan_id,"
+                " p.admin_only AS company_admin_only"
                 " FROM users u JOIN roles r ON r.id = u.role_id"
                 " LEFT JOIN companies s ON s.id = u.company_id"
+                " LEFT JOIN plans p ON p.id = s.plan_id"
                 " WHERE u.id = %s",
                 (user_id,),
             ).fetchone()
             if row is None or row["role"] == "admin":
+                return None
+            if row["company_admin_only"]:
                 return None
             if row["current_plan_id"] == plan_id:
                 return {"id": row["id"], "username": row["username"]}
@@ -1604,7 +1680,7 @@ def user_can_scan(user_id, repo_key):
             ).fetchone()
             if row is None:
                 return {"reason": "Пользователь не найден"}
-            if row["role"] == "admin":
+            if row["role"] == "admin" or row.get("plan_unlimited"):
                 return None
             company_id = row["company_id"]
             # Лимит и занятые места общие на компанию: репозиторий другого

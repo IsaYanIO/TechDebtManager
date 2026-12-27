@@ -239,6 +239,41 @@ def _allow_private_repos():
     return read_setting("ALLOW_PRIVATE_REPOS").lower() in ("1", "true", "yes", "on")
 
 
+DEFAULT_GIT_ALLOWED_HOSTS = "github.com,gitlab.com"
+
+
+def _host_name(host):
+    """Имя хоста без порта и скобок, в нижнем регистре."""
+    name = (host or "").strip().lower()
+    if ":" in name and not name.startswith("["):
+        name = name.rsplit(":", 1)[0]
+    return name.strip("[]")
+
+
+def _git_allowed_hosts():
+    """Хосты, на которые можно отправлять GIT_TOKEN (переменная GIT_ALLOWED_HOSTS)."""
+    raw = read_setting("GIT_ALLOWED_HOSTS", DEFAULT_GIT_ALLOWED_HOSTS)
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _host_allows_token(host):
+    """Токен уходит только на известный хост по https (порт по умолчанию)."""
+    raw = (host or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        return False
+    if ":" in raw and raw.rsplit(":", 1)[1] != "443":
+        return False
+    if "://" in raw:
+        return False
+    return _host_name(raw) in _git_allowed_hosts()
+
+
+def _is_github_host(host):
+    return _host_name(host) == "github.com"
+
+
 def _host_is_private(host):
     """Внутренний ли адрес у хоста: localhost, частные и служебные IP."""
     hostname = host.split(":")[0].strip("[]").lower()
@@ -379,10 +414,11 @@ def git_clone(host, owner, repo, dest, token, branch, cancel_event=None):
 
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"  # не зависать на запросе пароля
-    if token:
+    if token and _host_allows_token(host):
         # Токен передаётся через окружение git (extraheader), а не в адресе
         # и не в аргументах: он не попадёт в лог и список процессов.
-        user = "oauth2" if "gitlab" in host else "x-access-token"
+        # Чужой хост токен не получит: только белый список GIT_ALLOWED_HOSTS.
+        user = "x-access-token" if _is_github_host(host) else "oauth2"
         basic = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
         environment["GIT_CONFIG_COUNT"] = "1"
         environment["GIT_CONFIG_KEY_0"] = f"http.https://{host}/.extraheader"
@@ -468,14 +504,15 @@ def api_last_commit_seconds(repo_url, branch=None, token=""):
         return None
 
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+    send_token = bool(token) and _host_allows_token(host)
     headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
 
-    if "github" in host:
+    if _is_github_host(host):
         url = f"https://api.github.com/repos/{owner}/{repo}/commits"
         params = {"per_page": 1}
         if branch:
             params["sha"] = branch
-        if token:
+        if send_token:
             headers["Authorization"] = f"token {token}"
     else:
         project = quote(f"{owner}/{repo}", safe="")
@@ -483,7 +520,7 @@ def api_last_commit_seconds(repo_url, branch=None, token=""):
         params = {"per_page": 1}
         if branch:
             params["ref_name"] = branch
-        if token:
+        if send_token:
             headers["PRIVATE-TOKEN"] = token
 
     try:
@@ -579,8 +616,9 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
         return {}
 
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+    send_token = bool(token) and _host_allows_token(host)
     headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
-    is_github = "github" in host and "gitlab" not in host
+    is_github = _is_github_host(host)
     since_iso = (datetime.now(timezone.utc) - timedelta(days=90)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
@@ -611,7 +649,7 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
 
     if is_github:
         api = "https://api.github.com"
-        if token:
+        if send_token:
             headers["Authorization"] = f"token {token}"
         commit_params = {"since": since_iso, "per_page": 100}
         if branch:
@@ -659,7 +697,7 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
         }
     else:
         api = f"https://{host}/api/v4"
-        if token:
+        if send_token:
             headers["PRIVATE-TOKEN"] = token
         project = quote(f"{owner}/{repo}", safe="")
         commit_params = {"since": since_iso, "per_page": 100}
@@ -737,20 +775,20 @@ def download_archive(host, owner, repo, branch, token, dest, cancel_event=None):
     require_requests()
     headers = {"User-Agent": "TechDebtManager"}
 
-    if "github" in host:
+    if _is_github_host(host):
         kind = "tar"
         url = f"https://api.github.com/repos/{owner}/{repo}/tarball"
         if branch:
             url += f"/{quote(branch)}"
         params = None
-        if token:
+        if token and _host_allows_token(host):
             headers["Authorization"] = f"token {token}"
     else:
         kind = "zip"
         project = quote(f"{owner}/{repo}", safe="")
         url = f"https://{host}/api/v4/projects/{project}/repository/archive.zip"
         params = {"sha": branch} if branch else None
-        if token:
+        if token and _host_allows_token(host):
             headers["PRIVATE-TOKEN"] = token
 
     suffix = ".tar.gz" if kind == "tar" else ".zip"
@@ -1685,11 +1723,17 @@ def run_dotnet_scanner(
     log("⚠️  Ни один .NET-проект не собрался — C#/VB проверит Semgrep, остальные файлы — sonar-scanner")
     return last_result
 
-
 def run_sonar_scanner(
-    source, project_key, sonar_url, sonar_token, cancel_event=None, profile=None
+    source,
+    project_key,
+    sonar_url,
+    sonar_token,
+    cancel_event=None,
+    profile=None,
+    allow_dotnet_build=False,
 ):
-    """Анализирует проект: .NET — через Scanner for MSBuild, остальное — sonar-scanner."""
+    """Анализирует проект: .NET — через сборку и Scanner for MSBuild, если сборка
+    разрешена (только для администратора), остальное — sonar-scanner по файлам."""
     _check_cancel(cancel_event)
     source = Path(source).resolve()
     # Хвосты прерванного скана (.scannerwork/.sonartmp) ломают следующий запуск.
@@ -1704,7 +1748,20 @@ def run_sonar_scanner(
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
         exclusions = list(SCAN_EXCLUSIONS)
 
-        if profile["dotnet"] and shutil.which("dotnet") and shutil.which("sonar-scanner"):
+        if profile["dotnet"] and not allow_dotnet_build:
+            # Сборка dotnet build выполняет команды из файлов проекта
+            # (.csproj, .targets), то есть чужой код. Поэтому она разрешена
+            # только при проверке администратором. Остальным — анализ по файлам.
+            log(
+                "ℹ️ .NET: сборка не запускается (нужна роль администратора), "
+                "анализ только по файлам"
+            )
+        if (
+            allow_dotnet_build
+            and profile["dotnet"]
+            and shutil.which("dotnet")
+            and shutil.which("sonar-scanner")
+        ):
             dotnet_result = run_dotnet_scanner(
                 source,
                 project_key,
@@ -1828,8 +1885,12 @@ def analyze_source(
     semgrep_timeout=DEFAULT_TIMEOUT,
     skip_scan=False,
     notify=None,
+    allow_dotnet_build=False,
 ):
     """SonarQube и Semgrep за один проход: Semgrep идёт, пока SonarQube считает отчёт.
+
+    allow_dotnet_build=True разрешает сборку .NET (dotnet build). Его ставит
+    только API и только для пользователя с ролью «admin».
 
     Возвращает словарь: payload (общий отчёт), sonar_error, semgrep_error, profile.
     Ошибка одного инструмента не прерывает проверку — её берёт на себя другой.
@@ -1879,6 +1940,7 @@ def analyze_source(
                 sonar_token,
                 cancel_event=cancel_event,
                 profile=profile,
+                allow_dotnet_build=allow_dotnet_build,
             )
             stage("collecting", "Собираю метрики SonarQube")
             wait_for_computation(

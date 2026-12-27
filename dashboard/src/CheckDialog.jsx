@@ -108,11 +108,14 @@ export default function CheckDialog({
   initialRepo = '',
   projectKey = null,
   session = 0,
+  isAdmin = false,
 }) {
   const [repoUrl, setRepoUrl] = useState('');
   const [branch, setBranch] = useState('');
   const [branchTouched, setBranchTouched] = useState(false);
   const [token, setToken] = useState('');
+  // Сборка C# (dotnet build): флажок видят только администраторы.
+  const [allowDotnetBuild, setAllowDotnetBuild] = useState(true);
   const [job, setJob] = useState(null);
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState('');
@@ -148,6 +151,7 @@ export default function CheckDialog({
     setBranch('');
     setBranchTouched(false);
     setToken('');
+    setAllowDotnetBuild(true);
     setJob(null);
     setSummary(null);
     setError('');
@@ -278,6 +282,7 @@ export default function CheckDialog({
           branch: branchValue.trim() || null,
           git_token: token.trim() || null,
           project_key: projectKey,
+          ...(isAdmin ? { allow_dotnet_build: allowDotnetBuild } : {}),
         }),
       });
       setJob(created);
@@ -427,6 +432,23 @@ export default function CheckDialog({
                 />
               </label>
             </div>
+
+            {isAdmin && (
+              <label className="check-option">
+                <input
+                  type="checkbox"
+                  name="allow-dotnet-build"
+                  checked={allowDotnetBuild}
+                  onChange={(event) => setAllowDotnetBuild(event.target.checked)}
+                />
+                <span className="check-option-text">
+                  Сборка C# (dotnet build)
+                  <span className="check-branch-note">
+                    Для .NET-проектов. Без сборки C# и VB.NET проверяет только Semgrep.
+                  </span>
+                </span>
+              </label>
+            )}
 
             <button type="submit" className="primary" disabled={submitting}>
               {submitting ? 'Запускаю…' : 'Скачать и проверить'}

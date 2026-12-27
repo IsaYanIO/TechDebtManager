@@ -1,4 +1,36 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// Страница и выбранный проект запоминаются в браузере, чтобы перезапуск
+// страницы не возвращал пользователя на главную.
+const VIEW_STORAGE_KEY = 'tdm_view';
+const PROJECT_STORAGE_KEY = 'tdm_project';
+const KNOWN_VIEWS = ['landing', 'login', 'dashboard', 'account', 'admin'];
+
+function readStoredView() {
+  try {
+    const saved = localStorage.getItem(VIEW_STORAGE_KEY);
+    return KNOWN_VIEWS.includes(saved) ? saved : 'landing';
+  } catch {
+    return 'landing';
+  }
+}
+
+function readStoredProject() {
+  try {
+    return localStorage.getItem(PROJECT_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function storeValue(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Хранилище недоступно: просто не запоминаем.
+  }
+}
+
 import {
   LEVELS,
   localizeCweText,
@@ -381,12 +413,28 @@ function App() {
   const [historyEmpty, setHistoryEmpty] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [projectActionError, setProjectActionError] = useState('');
-  const [view, setView] = useState('landing');
+  const [view, setView] = useState(readStoredView);
   const [menuOpen, setMenuOpen] = useState(false);
   const goLanding = useCallback(() => {
     setView('landing');
     setMenuOpen(false);
   }, []);
+
+  useEffect(() => {
+    storeValue(VIEW_STORAGE_KEY, view);
+  }, [view]);
+
+  // Если сохранённая страница недоступна текущему пользователю — на дашборд.
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!user && !['landing', 'login'].includes(view)) {
+      setView('landing');
+    } else if (user && view === 'login') {
+      setView('dashboard');
+    } else if (user && view === 'admin' && user.role !== 'admin') {
+      setView('dashboard');
+    }
+  }, [authChecked, user, view]);
   const goDashboard = useCallback(() => {
     setView('dashboard');
     setMenuOpen(false);
@@ -459,8 +507,13 @@ function App() {
 
       setProjects(entries);
       setHistoryEmpty(entries.length === 0);
-      const project = entries[0] ?? null;
+      const storedDirectory = readStoredProject();
+      const project =
+        entries.find((item) => item.directory === storedDirectory) ??
+        entries[0] ??
+        null;
       setActiveDirectory(project?.directory ?? null);
+      storeValue(PROJECT_STORAGE_KEY, project?.directory ?? null);
       setSelectedRun(null);
 
       // История пуста: не показываем оставшиеся в data/ файлы прошлых проверок.
@@ -521,6 +574,7 @@ function App() {
     async (directory) => {
       const project = projects.find((item) => item.directory === directory) ?? null;
       setActiveDirectory(directory);
+      storeValue(PROJECT_STORAGE_KEY, directory);
       setHistoryOpen(false);
       setSelectedRun(null);
       setData(null);
@@ -594,6 +648,7 @@ function App() {
 
       setData(null);
       setActiveDirectory(null);
+      storeValue(PROJECT_STORAGE_KEY, null);
       refreshData();
     } catch (err) {
       setProjectActionError(`Не удалось удалить проект: ${err.message}`);
@@ -1451,6 +1506,7 @@ function App() {
         session={checkSession}
         initialRepo={rescanProject?.repo_url || ''}
         projectKey={rescanProject?.project_key || null}
+        isAdmin={user.role === 'admin'}
       />
 
       <ActionHistoryDialog

@@ -109,6 +109,66 @@ function ColumnHead({ label, filter, onFilter, sort, field, onSort }) {
   );
 }
 
+function paginate(items, page, pageSize) {
+  if (pageSize === 'all') {
+    return { items, page: 1, pages: 1, total: items.length };
+  }
+  const pages = Math.max(1, Math.ceil(items.length / pageSize));
+  const current = Math.min(Math.max(1, page), pages);
+  const start = (current - 1) * pageSize;
+  return {
+    items: items.slice(start, start + pageSize),
+    page: current,
+    pages,
+    total: items.length,
+  };
+}
+
+function Pagination({ data, pageSize, onPageChange, onPageSizeChange }) {
+  if (data.total === 0) return null;
+  return (
+    <div className="admin-pagination">
+      <span className="admin-usage">
+        Страница {data.page} из {data.pages}
+      </span>
+      <div className="admin-pagination-controls">
+        <button
+          type="button"
+          className="admin-page-button"
+          onClick={() => onPageChange(data.page - 1)}
+          disabled={data.page <= 1}
+        >
+          ← Назад
+        </button>
+        <button
+          type="button"
+          className="admin-page-button"
+          onClick={() => onPageChange(data.page + 1)}
+          disabled={data.page >= data.pages}
+        >
+          Вперёд →
+        </button>
+        <label className="admin-page-size">
+          <span>На странице</span>
+          <select
+            value={pageSize}
+            onChange={(event) =>
+              onPageSizeChange(
+                event.target.value === 'all' ? 'all' : Number(event.target.value),
+              )
+            }
+            aria-label="Количество строк на странице"
+          >
+            <option value={10}>10</option>
+            <option value={20}>20</option>
+            <option value="all">Все</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  );
+}
+
 export default function Admin({ user, onHome, onDashboard, onAccount }) {
   const [users, setUsers] = useState([]);
   const [roles, setRoles] = useState([]);
@@ -165,6 +225,19 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
   const [userSort, setUserSort] = useState({ field: '', dir: '' });
   const [repoSort, setRepoSort] = useState({ field: '', dir: '' });
   const [grantTarget, setGrantTarget] = useState('');
+  const [paging, setPaging] = useState({
+    users: { page: 1, size: 10 },
+    companies: { page: 1, size: 10 },
+    repos: { page: 1, size: 10 },
+    plans: { page: 1, size: 10 },
+    audit: { page: 1, size: 10 },
+  });
+
+  const pageState = (key) => paging[key];
+  const setPage = (key, page) =>
+    setPaging((prev) => ({ ...prev, [key]: { ...prev[key], page } }));
+  const setPageSize = (key, size) =>
+    setPaging((prev) => ({ ...prev, [key]: { size, page: 1 } }));
 
   const setUserFilter = (field, value) =>
     setUserFilters((prev) => ({ ...prev, [field]: value }));
@@ -296,10 +369,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
     const matchesName = matchesText(item.username, userTexts.name);
     const matchesCompany = matchesText(item.company?.name, userTexts.company);
     const matchesRole = matchesText(roleTitle(item.role), userTexts.role);
-    const matchesPlan = matchesText(
-      item.role === 'admin' ? 'без тарифа' : item.plan?.title,
-      userTexts.plan,
-    );
+    const matchesPlan = matchesText(item.plan?.title, userTexts.plan);
     const matchesCreated = matchesText(formatDate(item.created_at), userTexts.created);
     const matchesSessions = matchesText(item.active_sessions, userTexts.sessions);
     return (
@@ -338,7 +408,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
     name: (item) => item.username || '',
     company: (item) => item.company?.name || '',
     role: (item) => roleTitle(item.role),
-    plan: (item) => (item.role === 'admin' ? '' : item.plan?.title || ''),
+    plan: (item) => item.plan?.title || '',
     created: (item) => item.created_at || '',
     sessions: (item) => Number(item.active_sessions) || 0,
   };
@@ -420,11 +490,23 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
     details: (entry) => formatAuditDetails(entry.details),
   };
   const sortedAudit = sortItems(filteredAudit, auditSort, auditSortGetters);
+  const assignablePlans = plans.filter((plan) => !plan.admin_only);
+  const planLimit = (plan) =>
+    plan?.unlimited ? 'без лимита' : `до ${plan?.max_repos ?? '—'} реп.`;
+  const usersPage = paginate(sortedUsers, pageState('users').page, pageState('users').size);
+  const companiesPage = paginate(
+    sortedCompanies,
+    pageState('companies').page,
+    pageState('companies').size,
+  );
+  const reposPage = paginate(sortedRepos, pageState('repos').page, pageState('repos').size);
+  const plansPage = paginate(plans, pageState('plans').page, pageState('plans').size);
+  const auditPage = paginate(sortedAudit, pageState('audit').page, pageState('audit').size);
 
   function openCreateCompany() {
     setEditingCompany(null);
     setCompanyName('');
-    setCompanyPlan(plans[0]?.code || 'free');
+    setCompanyPlan(assignablePlans[0]?.code || 'free');
     setError('');
     setCompanyOpen(true);
   }
@@ -456,9 +538,12 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
     setBusy(true);
     try {
       if (editingCompany) {
+        const body = editingCompany.admin_only
+          ? { name }
+          : { name, plan: companyPlan };
         await apiRequest(`/api/admin/companies/${editingCompany.id}`, {
           method: 'PATCH',
-          body: JSON.stringify({ name, plan: companyPlan }),
+          body: JSON.stringify(body),
         });
         setDone(`Компания ${name} изменена`);
       } else {
@@ -491,9 +576,9 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
       return;
     }
     const isAdmin = newRole === 'admin';
-    const useExisting = newCompanyId !== '';
+    const useExisting = !isAdmin && newCompanyId !== '';
     const companyName = newCompanyName.trim();
-    if (!useExisting && !companyName) {
+    if (!isAdmin && !useExisting && !companyName) {
       setError('Укажите название новой компании');
       return;
     }
@@ -505,9 +590,9 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
           username: newUsername.trim(),
           password: newPassword,
           role: newRole,
-          plan: useExisting || isAdmin ? null : newPlan,
-          company_id: useExisting ? Number(newCompanyId) : null,
-          company_name: useExisting ? null : companyName,
+          plan: isAdmin || useExisting ? null : newPlan,
+          company_id: isAdmin || !useExisting ? null : Number(newCompanyId),
+          company_name: isAdmin || useExisting ? null : companyName,
         }),
       });
       setDone(`Пользователь ${newUsername.trim()} создан`);
@@ -795,7 +880,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
             </div>
             <p className="admin-hint admin-dialog-hint">
               Логин — от 2 символов, пароль — от 6 символов. Администратору
-              тариф не назначается.
+              тариф «Администратор» с безлимитом назначается автоматически.
             </p>
 
         <form className="admin-create admin-dialog-form" onSubmit={handleCreate}>
@@ -836,32 +921,38 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                 ))}
               </select>
             </label>
-            <label className="account-field">
-              <span>Компания</span>
-              <select
-                value={newCompanyId}
-                onChange={(event) => setNewCompanyId(event.target.value)}
-              >
-                <option value="">— Новая компания —</option>
-                {companies.map((company) => (
-                  <option key={company.id} value={company.id}>
-                    {company.name} ({company.plan_title})
-                  </option>
-                ))}
-              </select>
-            </label>
-            {newCompanyId === '' && (
-              <label className="account-field">
-                <span>Название компании</span>
-                <input
-                  type="text"
-                  value={newCompanyName}
-                  onChange={(event) => setNewCompanyName(event.target.value)}
-                  autoComplete="off"
-                  maxLength={100}
-                  required
-                />
-              </label>
+            {newRole !== 'admin' && (
+              <>
+                <label className="account-field">
+                  <span>Компания</span>
+                  <select
+                    value={newCompanyId}
+                    onChange={(event) => setNewCompanyId(event.target.value)}
+                  >
+                    <option value="">— Новая компания —</option>
+                    {companies
+                      .filter((company) => !company.admin_only)
+                      .map((company) => (
+                        <option key={company.id} value={company.id}>
+                          {company.name} ({company.plan_title})
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                {newCompanyId === '' && (
+                  <label className="account-field">
+                    <span>Название компании</span>
+                    <input
+                      type="text"
+                      value={newCompanyName}
+                      onChange={(event) => setNewCompanyName(event.target.value)}
+                      autoComplete="off"
+                      maxLength={100}
+                      required
+                    />
+                  </label>
+                )}
+              </>
             )}
             <label className="account-field">
               <span>Тариф</span>
@@ -873,17 +964,20 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   </option>
                 </select>
               ) : newRole === 'admin' ? (
-                <select value="none" disabled aria-label="Тариф не нужен">
-                  <option value="none">без тарифа (админ)</option>
+                <select value="none" disabled aria-label="Тариф администратора">
+                  <option value="none">
+                    {plans.find((item) => item.admin_only)?.title || 'Администратор'}{' '}
+                    — без лимита (автоматически)
+                  </option>
                 </select>
               ) : (
                 <select
                   value={newPlan}
                   onChange={(event) => setNewPlan(event.target.value)}
                 >
-                  {plans.map((item) => (
+                  {assignablePlans.map((item) => (
                     <option key={item.code} value={item.code}>
-                      {item.title} — до {item.max_repos} реп.
+                      {item.title} — {planLimit(item)}
                     </option>
                   ))}
                 </select>
@@ -986,7 +1080,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
               </tr>
             </thead>
             <tbody>
-            {sortedUsers.map((item) => {
+            {usersPage.items.map((item) => {
               const self = item.id === user.id;
               const isAdmin = item.role === 'admin';
               return (
@@ -1018,7 +1112,9 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   <td>
                   <span className="admin-plan-cell">
                     {isAdmin ? (
-                      <span className="admin-no-plan">без тарифа</span>
+                      <span className="admin-no-plan">
+                        {item.plan?.title || 'Администратор'} — без лимита
+                      </span>
                     ) : (
                       <>
                         <select
@@ -1027,9 +1123,9 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                           disabled={busy}
                           aria-label={`Тариф пользователя ${item.username}`}
                         >
-                          {plans.map((plan) => (
+                          {assignablePlans.map((plan) => (
                             <option key={plan.code} value={plan.code}>
-                              {plan.title} — до {plan.max_repos} реп.
+                              {plan.title} — {planLimit(plan)}
                             </option>
                           ))}
                         </select>
@@ -1073,6 +1169,12 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
             </tbody>
           </table>
           </div>
+          <Pagination
+            data={usersPage}
+            pageSize={pageState('users').size}
+            onPageChange={(page) => setPage('users', page)}
+            onPageSizeChange={(size) => setPageSize('users', size)}
+          />
           {filteredUsers.length === 0 && (
             <p className="admin-hint">Пользователи не найдены.</p>
           )}
@@ -1130,13 +1232,16 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedCompanies.map((company) => (
+                  {companiesPage.items.map((company) => (
                     <tr key={company.id}>
                       <td>
                         <b>{company.name}</b>
                       </td>
                       <td>
-                        {company.plan_title} — до {company.max_repos} реп.
+                        {company.plan_title}
+                        {company.unlimited
+                          ? ' — без лимита'
+                          : ` — до ${company.max_repos} реп.`}
                       </td>
                       <td>{company.users_count}</td>
                       <td>
@@ -1159,6 +1264,12 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
               </table>
             </div>
           )}
+          <Pagination
+            data={companiesPage}
+            pageSize={pageState('companies').size}
+            onPageChange={(page) => setPage('companies', page)}
+            onPageSizeChange={(size) => setPageSize('companies', size)}
+          />
           <div className="admin-toolbar admin-plan-toolbar">
             <button
               type="button"
@@ -1219,16 +1330,24 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                 </label>
                 <label className="account-field">
                   <span>Тариф</span>
-                  <select
-                    value={companyPlan}
-                    onChange={(event) => setCompanyPlan(event.target.value)}
-                  >
-                    {plans.map((item) => (
-                      <option key={item.code} value={item.code}>
-                        {item.title} — до {item.max_repos} реп.
+                  {editingCompany?.admin_only ? (
+                    <select value="admin" disabled aria-label="Тариф администратора">
+                      <option value="admin">
+                        {editingCompany.plan_title} — без лимита
                       </option>
-                    ))}
-                  </select>
+                    </select>
+                  ) : (
+                    <select
+                      value={companyPlan}
+                      onChange={(event) => setCompanyPlan(event.target.value)}
+                    >
+                      {assignablePlans.map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {item.title} — {planLimit(item)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </label>
               </div>
               {error && <p className="login-error">{error}</p>}
@@ -1304,7 +1423,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                 </tr>
               </thead>
               <tbody>
-              {sortedRepos.map((project) => {
+              {reposPage.items.map((project) => {
                 const access = project.access || [];
                 const candidates = users.filter(
                   (item) =>
@@ -1401,6 +1520,12 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
             </table>
             </div>
           )}
+          <Pagination
+            data={reposPage}
+            pageSize={pageState('repos').size}
+            onPageChange={(page) => setPage('repos', page)}
+            onPageSizeChange={(size) => setPageSize('repos', size)}
+          />
         </div>
 
         <div className="admin-plans">
@@ -1417,15 +1542,18 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
               </tr>
             </thead>
             <tbody>
-            {plans.map((plan) => (
+            {plansPage.items.map((plan) => (
               <tr key={plan.code}>
                 <td>
                   <b>{plan.title}</b>
                 </td>
-                <td>до {plan.max_repos}</td>
+                <td>{plan.unlimited ? 'без лимита' : `до ${plan.max_repos}`}</td>
                 <td>{formatPrice(plan.price_rub)}</td>
                 <td>{plan.target_segment}</td>
                 <td>
+                {plan.admin_only ? (
+                  <span className="admin-usage">только для администраторов</span>
+                ) : (
                 <span className="admin-actions">
                   <button
                     type="button"
@@ -1448,12 +1576,19 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                     🗑
                   </button>
                 </span>
+                )}
                 </td>
               </tr>
             ))}
             </tbody>
           </table>
           </div>
+          <Pagination
+            data={plansPage}
+            pageSize={pageState('plans').size}
+            onPageChange={(page) => setPage('plans', page)}
+            onPageSizeChange={(size) => setPageSize('plans', size)}
+          />
           <div className="admin-toolbar admin-plan-toolbar">
             <button
               type="button"
@@ -1637,7 +1772,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedAudit.map((entry) => (
+                  {auditPage.items.map((entry) => (
                     <tr key={entry.id}>
                       <td>{formatDateTime(entry.created_at)}</td>
                       <td>{entry.actor || '—'}</td>
@@ -1652,6 +1787,12 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
               </table>
             </div>
           )}
+          <Pagination
+            data={auditPage}
+            pageSize={pageState('audit').size}
+            onPageChange={(page) => setPage('audit', page)}
+            onPageSizeChange={(size) => setPageSize('audit', size)}
+          />
         </div>
 
         <p className="admin-hint">

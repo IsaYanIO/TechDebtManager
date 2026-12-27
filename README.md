@@ -76,7 +76,8 @@ cp .env.example .env      # Windows: copy .env.example .env
 - `GIGACHAT_CREDENTIALS` — Authorization key из GigaChat Studio (Base64 от
   `client_id:client_secret`); модель задаётся в `GIGACHAT_MODEL`;
 - `GIT_TOKEN` — только для приватных репозиториев; токен также можно ввести
-  в окне проверки;
+  в окне проверки. Токен уходит только на хосты из `GIT_ALLOWED_HOSTS`
+  (по умолчанию `github.com,gitlab.com`) и только по `https`;
 - `AUTH_DB_HOST`, `AUTH_DB_PORT`, `AUTH_DB_NAME`, `AUTH_DB_USER`,
   `AUTH_DB_PASSWORD` — подключение к PostgreSQL (локальный сервер на этом ПК;
   из контейнера он доступен как `host.docker.internal`). Роль `techdebt` и базу
@@ -203,8 +204,10 @@ docker compose start api
 
 Тарифы заданы в `db/migrations/002_seed_roles_plans.sql`: Free — 1 репозиторий, 0 ₽;
 Starter — 5 репозиториев, 9 900 ₽; Growth — 20 репозиториев, 29 900 ₽. У администратора
-тарифа нет, лимит на него не действует. Обычный пользователь видит только свои проекты
-и проекты, к которым ему выдан доступ.
+есть скрытый безлимитный тариф «admin» (`db/migrations/014_admin_plan.sql`): он не
+показывается в публичном списке тарифов, назначается автоматически при создании
+администратора и не может быть выдан обычному пользователю или компании. Обычный
+пользователь видит только свои проекты и проекты, к которым ему выдан доступ.
 
 ### 5. Проверка из интерфейса
 
@@ -479,14 +482,14 @@ http://localhost:5173. Данные в dev-режиме отдаёт плаги�
 | Мобильные Flutter / Dart | конфигурации и IaC | Dart, Info.plist, AndroidManifest.xml, TLS и WebView |
 | Мобильные и десктопные Apple (Swift, Objective-C) | конфигурации и IaC | Swift, Objective-C, Info.plist, Keychain, ATS |
 | Мобильные React Native / Expo / Capacitor / Cordova | JS/TS, HTML | JS/TS, AndroidManifest.xml, Info.plist, настройки WebView |
-| Десктоп .NET (WPF, WinForms, Avalonia, MAUI/Xamarin) | C#, VB.NET через `dotnet build` + Scanner for MSBuild | C#, VB.NET, конфиги, обход проверки сертификатов |
+| Десктоп .NET (WPF, WinForms, Avalonia, MAUI/Xamarin) | C#, VB.NET через `dotnet build` + Scanner for MSBuild — только при проверке администратором; иначе конфигурации и IaC | C#, VB.NET, конфиги, обход проверки сертификатов |
 | Десктоп Electron / Tauri | HTML, CSS, JS/TS | JS/TS, настройки Electron (`nodeIntegration`, `contextIsolation`, `webSecurity`), JSON/YAML |
 | Десктоп и системные C/C++ | конфигурации и IaC | C/C++: буферы, `system()`, опасные строковые функции |
 | Десктоп Python (Qt/Tkinter) и серверные Python, PHP, Go, Ruby, Scala | Python, PHP, Go, Ruby, Scala, Groovy | Python, PHP, Go, Ruby, Scala, IaC |
 | Rust | конфигурации и IaC | Rust, Cargo-конфиги, Terraform/Docker |
 | Инфраструктура (Docker, Terraform, Kubernetes) | IaC-плагин SonarQube | Dockerfile, Terraform, Kubernetes YAML, секреты |
 
-Если SonarQube Community Edition не может разобрать стек (Swift, Objective-C, Dart, C/C++, Rust) или сборка проекта не удалась, проверка не падает: SonarQube сохраняет пустой отчёт с причиной в поле `sonar_error`, а Semgrep продолжает анализ. Для .NET пайплайн сначала собирает решение, затем пробует отдельные проекты с `EnableWindowsTargeting=true` — так проверяются Windows- и кроссплатформенные проекты без Windows SDK.
+Если SonarQube Community Edition не может разобрать стек (Swift, Objective-C, Dart, C/C++, Rust) или сборка не удалась, проверка не падает: SonarQube сохраняет пустой отчёт с причиной в поле `sonar_error`, а Semgrep продолжает анализ. Сборка .NET (`dotnet build`) выполняет команды из файлов проекта, поэтому она идёт только при проверке пользователем с ролью администратора. Администратор может выключить сборку для отдельной проверки флажком «Сборка C# (dotnet build)» в окне выбора репозитория. У остальных пользователей, а также в плановых и вебхук-проверках сборка не запускается: C# и VB.NET проверяет только Semgrep.
 
 Ограничения:
 

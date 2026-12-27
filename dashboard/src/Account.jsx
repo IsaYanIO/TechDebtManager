@@ -117,8 +117,10 @@ export default function Account({ user, onLogout, onHome, onDashboard, onAdmin }
             <>
               <p className="account-sub">
                 <b>{company.name}</b>. Тариф: {company.plan?.title ?? '—'}.
-                Просканировано репозиториев: {company.used_repos ?? 0} из{' '}
-                {company.plan?.max_repos ?? '—'}.
+                Просканировано репозиториев: {company.used_repos ?? 0}
+                {company.plan?.unlimited
+                  ? ' — без ограничений.'
+                  : ` из ${company.plan?.max_repos ?? '—'}.`}
               </p>
               <p className="theme-title account-users-title">
                 Пользователи компании ({company.users.length})
@@ -149,7 +151,12 @@ export default function Account({ user, onLogout, onHome, onDashboard, onAdmin }
 
         <div className="theme-block">
           <p className="theme-title">Тариф</p>
-          {user.role === 'admin' ? (
+          {user.plan?.unlimited ? (
+            <p className="account-sub">
+              <b>{user.plan.title}</b>: без ограничений на число репозиториев.
+              Просканировано: {user.used_repos ?? 0}.
+            </p>
+          ) : user.role === 'admin' ? (
             <p className="account-sub">
               Администратор — без тарифа, ограничений на число репозиториев нет.
             </p>

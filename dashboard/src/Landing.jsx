@@ -4,53 +4,119 @@ import Footer from './Footer';
 
 const FEATURES = [
   {
+    icon: '🛡️',
+    title: 'Два анализатора — одна картина',
+    text: 'SonarQube отвечает за качество кода, Semgrep ищет уязвимости. Результаты приходят в одном отчёте: не нужно сводить таблицы из двух систем вручную.',
+  },
+  {
     icon: '💬',
-    title: 'Понятно каждому',
-    text: 'GigaChat переводит проблемы анализаторов на обычный язык: что не так, почему это важно и что исправить первым. Отчёт читает вся команда, а не только разработчики.',
+    title: 'Объяснения без перевода с технического',
+    text: 'GigaChat объясняет каждую находку простыми словами: что не так, чем это грозит продукту и что исправить. Отчёт понимает и разработчик, и руководитель.',
   },
   {
     icon: '🎯',
-    title: 'Только важное сверху',
-    text: 'ML-модель и GigaChat расставляют находки по техническому риску и бизнес-критичности. В первую очередь в работу идут проблемы, которые сильнее всего влияют на продукт.',
-  },
-  {
-    icon: '🛡️',
-    title: 'Два анализатора сразу',
-    text: 'SonarQube отвечает за качество кода, Semgrep — за безопасность. Результаты приходят в одном отчёте, а не в двух разных системах.',
+    title: 'Приоритеты по риску и бизнесу',
+    text: 'ML-модель оценивает технический риск каждой проблемы, а GigaChat учитывает важность для продукта. Сверху — то, что действительно стоит делать первым.',
   },
   {
     icon: '🗺️',
-    title: 'План, а не список',
-    text: 'GigaChat собирает roadmap модернизации: фазы, сроки, трудозатраты и ожидаемый эффект. Понятно, с чего начать и что это даст.',
+    title: 'Roadmap вместо бесконечного списка',
+    text: 'Платформа собирает план модернизации: фазы, сроки, трудозатраты и ожидаемый эффект. Сразу видно, с чего начать и что это даст команде.',
   },
   {
     icon: '📈',
-    title: 'Прогресс виден',
-    text: 'Каждая проверка сохраняется в истории. Сравнение с предыдущей проверкой показывает, что улучшилось, включая Change lead time.',
+    title: 'Прогресс в цифрах «до и после»',
+    text: 'Каждая проверка сохраняется в истории. Сравнение с прошлой проверкой показывает, что улучшилось по 11 метрикам, включая Change lead time.',
   },
   {
     icon: '🏢',
-    title: 'Для команд и компаний',
-    text: 'Компании, тарифы и доступы к репозиториям — в одном месте. Администратор управляет пользователями, тарифами и выданными доступами.',
+    title: 'Готовая работа для всей компании',
+    text: 'Компании, тарифы, пользователи и доступы к репозиториям — в одном месте. Администратор управляет командой, а сотрудники видят только свои проекты.',
   },
 ];
 
 const STEPS = [
   {
     title: 'Подключите репозиторий',
-    text: 'Укажите ссылку на репозиторий и ветку. Повторная проверка того же репозитория место по тарифу не занимает.',
+    text: 'Укажите ссылку на GitHub или GitLab и ветку. Отдельная установка на ваш сервер не нужна. Повторная проверка того же репозитория место по тарифу не занимает.',
   },
   {
     title: 'Запустите проверку',
-    text: 'SonarQube и Semgrep анализируют код проекта и собирают все находки.',
+    text: 'SonarQube и Semgrep одновременно анализируют код проекта и собирают находки в одном отчёте. Целевое время проверки — до 15 минут.',
   },
   {
-    title: 'GigaChat объясняет',
-    text: 'Нейросеть объясняет находки простыми словами и расставляет приоритеты по важности.',
+    title: 'Получите объяснения',
+    text: 'GigaChat переводит находки на понятный язык, расставляет приоритеты и подсказывает, как исправить каждую проблему.',
   },
   {
-    title: 'Получите план',
-    text: 'В дашборде — ранжированные проблемы, roadmap модернизации и сравнение с прошлой проверкой.',
+    title: 'Работайте по плану',
+    text: 'В дашборде — ранжированные проблемы, roadmap модернизации по фазам и сравнение с прошлой проверкой, чтобы видеть прогресс.',
+  },
+];
+
+const BEFORE_ITEMS = [
+  'Сотни предупреждений в двух разных системах',
+  'Отчёт понятен только сильному разработчику',
+  'Непонятно, что исправлять первым',
+  'Прогресс нельзя показать руководству',
+  'Нет плана: только длинный список задач',
+];
+
+const AFTER_ITEMS = [
+  'Единый отчёт SonarQube и Semgrep',
+  'Каждая проблема объяснена простыми словами',
+  'Приоритеты по техническому риску и важности для продукта',
+  'Сравнение «до и после» по 11 метрикам',
+  'Roadmap по фазам, срокам и трудозатратам',
+];
+
+const AUDIENCE = [
+  {
+    icon: '👔',
+    title: 'Руководителям и владельцам продукта',
+    text: 'Понятная картина технического риска: сколько долга, что он тормозит и какой эффект даст модернизация. Без погружения в код.',
+  },
+  {
+    icon: '🧭',
+    title: 'Тимлидам и архитекторам',
+    text: 'Готовый план работ с приоритетами. Можно распределять задачи по команде и спорить не о списках, а о сроках и результате.',
+  },
+  {
+    icon: '👩‍💻',
+    title: 'Командам разработки',
+    text: 'Находки не дублируются между инструментами, а каждая сопровождается объяснением и направлением рефакторинга.',
+  },
+  {
+    icon: '🔐',
+    title: 'Компаниям с требованиями к доступу',
+    text: 'Отчёты хранятся в защищённой базе и выдаются только своей компании и тем, кому выдан доступ к репозиторию.',
+  },
+];
+
+const FAQ = [
+  {
+    question: 'Нужно ли что-то устанавливать?',
+    answer: 'Нет. Достаточно войти в дашборд и указать ссылку на репозиторий. Анализ, объяснения и отчёт формируются на стороне платформы.',
+  },
+  {
+    question: 'Какие репозитории поддерживаются?',
+    answer: 'GitHub и GitLab, включая публичные и приватные репозитории (для приватных нужен токен доступа). Можно выбрать ветку.',
+  },
+  {
+    question: 'Сколько занимает проверка?',
+    answer: 'Целевое время одной проверки — до 15 минут. Результат сохраняется в истории проекта вместе с отчётом и roadmap.',
+  },
+  {
+    question: 'Можно ли проверить репозиторий повторно?',
+    answer: 'Да. Повторная проверка того же репозитория место по тарифу не занимает. После неё появится сравнение с прошлой проверкой: что улучшилось, а что добавилось.',
+  },
+  {
+    question: 'Кто видит мои отчёты?',
+    answer: 'Только ваша компания и те, кому администратор выдал доступ к этому репозиторию. Обычный пользователь не видит чужие проекты.',
+  },
+  {
+    question: 'Что входит в бесплатный тариф?',
+    answer: 'Тариф Free бесплатный и позволяет проверить 1 репозиторий. Платные тарифы снимают лимит для больших команд — подробности ниже.',
   },
 ];
 
@@ -61,12 +127,14 @@ const PLAN_FEATURES = [
   'История проверок и сравнение метрик',
 ];
 
-function formatStat(value) {
-  if (value === null || value === undefined) return '—';
-  const number = Number(value);
-  if (!Number.isFinite(number)) return '—';
-  return new Intl.NumberFormat('ru-RU').format(number);
-}
+// Только факты о продукте: без данных пользователей и их репозиториев.
+const PRODUCT_METRICS = [
+  { label: 'Анализатора', value: '2', hint: 'SonarQube + Semgrep' },
+  { label: 'Цель проверки', value: '15 мин', hint: 'по SLA' },
+  { label: 'Проверок в истории', value: '50', hint: 'на каждый проект' },
+  { label: 'Метрик сравнения', value: '11', hint: 'плюс Change lead time' },
+  { label: 'Шага до плана', value: '4', hint: 'от ссылки до roadmap' },
+];
 
 function formatPrice(value) {
   const number = Number(value);
@@ -90,17 +158,10 @@ export default function Landing({
   onAccount,
   onAdmin,
 }) {
-  const [stats, setStats] = useState(null);
   const [plans, setPlans] = useState([]);
 
   useEffect(() => {
     let active = true;
-    fetch('/api/public/stats', { cache: 'no-store' })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => {
-        if (active && data) setStats(data);
-      })
-      .catch(() => {});
     fetch('/api/public/plans', { cache: 'no-store' })
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => {
@@ -111,14 +172,6 @@ export default function Landing({
       active = false;
     };
   }, []);
-
-  const metrics = [
-    { label: 'Пользователей', value: stats?.users, hint: 'уже в системе' },
-    { label: 'Компаний', value: stats?.companies, hint: 'на платформе' },
-    { label: 'Репозиториев', value: stats?.projects, hint: 'в истории проверок' },
-    { label: 'Проверок', value: stats?.checks, hint: 'выполнено' },
-    { label: 'Найдено проблем', value: stats?.issues, hint: 'SonarQube + Semgrep' },
-  ];
 
   const popularIndex = plans.length > 1 ? Math.floor(plans.length / 2) : -1;
 
@@ -151,11 +204,13 @@ export default function Landing({
           )}
         </div>
 
-        <h1>Технический долг — человеческим языком</h1>
+        <span className="landing-badge">Управление техническим долгом для команд и бизнеса</span>
+        <h1>Превратите технический долг в понятный план роста</h1>
         <p className="hero-lead">
           TechDebtManager объединяет SonarQube и Semgrep, а GigaChat объясняет находки
           простыми словами: что не так, почему это важно и что исправить первым. Вместо
-          длинного списка предупреждений команда получает понятный план модернизации.
+          сотен предупреждений команда получает приоритеты, roadmap модернизации и
+          измеримый прогресс «до и после».
         </p>
 
         <div className="landing-actions">
@@ -164,10 +219,13 @@ export default function Landing({
             className="check-button"
             onClick={user ? onOpenDashboard : onLogin}
           >
-            {user ? 'Открыть дашборд' : 'Войти'}
+            {user ? 'Открыть дашборд' : 'Начать бесплатно'}
           </button>
           <a className="landing-ghost" href="#features">
             Возможности
+          </a>
+          <a className="landing-ghost" href="#how">
+            Как это работает
           </a>
           {plans.length > 0 && (
             <a className="landing-ghost" href="#pricing">
@@ -176,23 +234,67 @@ export default function Landing({
           )}
         </div>
 
+        <p className="landing-trust">
+          Бесплатный тариф для старта · Отчёт на русском языке · Доступы по компании
+        </p>
+
         <div className="kpis landing-kpis">
-          {metrics.map((item) => (
+          {PRODUCT_METRICS.map((item) => (
             <div className="kpi" key={item.label}>
               <p className="kpi-label">{item.label}</p>
-              <p className="kpi-value">{formatStat(item.value)}</p>
+              <p className="kpi-value">{item.value}</p>
               <p className="kpi-hint">{item.hint}</p>
             </div>
           ))}
         </div>
       </header>
 
+      <section className="section" id="problem">
+        <div className="section-head">
+          <div>
+            <h2>Технический долг незаметно съедает скорость команды</h2>
+            <p className="section-sub">
+              Пока задачи копятся в бэклоге, новые функции выходят всё медленнее.
+              Знакомо?
+            </p>
+          </div>
+        </div>
+        <div className="landing-compare">
+          <article className="compare-card">
+            <h3>Обычный анализ кода</h3>
+            <ul>
+              {BEFORE_ITEMS.map((item) => (
+                <li key={item}>
+                  <span className="compare-mark before" aria-hidden="true">
+                    −
+                  </span>
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </article>
+          <article className="compare-card compare-card-good">
+            <h3>С TechDebtManager</h3>
+            <ul>
+              {AFTER_ITEMS.map((item) => (
+                <li key={item}>
+                  <span className="compare-mark after" aria-hidden="true">
+                    ✓
+                  </span>
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </article>
+        </div>
+      </section>
+
       <section className="section" id="features">
         <div className="section-head">
           <div>
-            <h2>Почему выбирают TechDebtManager</h2>
+            <h2>Всё для управления долгом — в одном окне</h2>
             <p className="section-sub">
-              Технический долг становится понятным, измеримым и управляемым
+              Анализ, объяснения, приоритеты и план работ без ручной сборки отчётов
             </p>
           </div>
         </div>
@@ -209,11 +311,35 @@ export default function Landing({
         </div>
       </section>
 
-      <section className="section">
+      <section className="section" id="audience">
         <div className="section-head">
           <div>
-            <h2>Как это работает</h2>
-            <p className="section-sub">От репозитория до готового плана — четыре шага</p>
+            <h2>Кому подходит TechDebtManager</h2>
+            <p className="section-sub">
+              Одна платформа для руководителей, тимлидов и команды разработки
+            </p>
+          </div>
+        </div>
+        <div className="landing-audience">
+          {AUDIENCE.map((item) => (
+            <article className="landing-audience-card" key={item.title}>
+              <span className="landing-feature-icon" aria-hidden="true">
+                {item.icon}
+              </span>
+              <h3>{item.title}</h3>
+              <p>{item.text}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="section" id="how">
+        <div className="section-head">
+          <div>
+            <h2>От ссылки на репозиторий до плана — четыре шага</h2>
+            <p className="section-sub">
+              Первый результат можно получить уже через 15 минут
+            </p>
           </div>
         </div>
         <div className="landing-steps">
@@ -233,9 +359,10 @@ export default function Landing({
         <section className="section" id="pricing">
           <div className="section-head">
             <div>
-              <h2>Тарифы</h2>
+              <h2>Прозрачные тарифы для команд любого размера</h2>
               <p className="section-sub">
-                Простые и прозрачные цены. Тариф действует для всей компании.
+                Начните бесплатно, а когда команда вырастет — подключите больше
+                репозиториев. Тариф действует для всей компании.
               </p>
             </div>
           </div>
@@ -297,17 +424,37 @@ export default function Landing({
         </section>
       )}
 
+      <section className="section" id="faq">
+        <div className="section-head">
+          <div>
+            <h2>Частые вопросы</h2>
+            <p className="section-sub">Коротко о том, как начать и что вы получите</p>
+          </div>
+        </div>
+        <div className="landing-faq">
+          {FAQ.map((item) => (
+            <details className="faq-item" key={item.question}>
+              <summary>{item.question}</summary>
+              <p>{item.answer}</p>
+            </details>
+          ))}
+        </div>
+      </section>
+
       <section className="landing-cta">
         <div>
-          <h2>Готовы увидеть свой технический долг?</h2>
-          <p>Войдите и проверьте репозиторий — GigaChat объяснит результат.</p>
+          <h2>Узнайте, сколько стоит технический долг вашего проекта</h2>
+          <p>
+            Войдите, укажите репозиторий — через 15 минут получите понятный отчёт,
+            приоритеты и план модернизации.
+          </p>
         </div>
         <button
           type="button"
           className="check-button"
           onClick={user ? onOpenDashboard : onLogin}
         >
-          {user ? 'Открыть дашборд' : 'Войти'}
+          {user ? 'Открыть дашборд' : 'Начать бесплатно'}
         </button>
       </section>
 

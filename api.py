@@ -125,6 +125,8 @@ class CheckRequest(BaseModel):
     git_token: str | None = Field(default=None, max_length=500)
     # Повторная проверка: ключ проекта из истории, чтобы результат лёг в ту же папку.
     project_key: str | None = Field(default=None, max_length=120)
+    # Сборка .NET (dotnet build): переключатель доступен только администратору.
+    allow_dotnet_build: bool | None = None
 
 
 def now():
@@ -649,9 +651,29 @@ def build_projects_list():
     return items
 
 
+def user_allows_dotnet_build(user_id):
+    """Сборка .NET (dotnet build) разрешена только администратору.
+
+    Без пользователя (вебхук, расписание) сборка запрещена.
+    """
+    if user_id is None:
+        return False
+    actor = auth.get_user(user_id)
+    return bool(actor and actor.get("role") == "admin")
+
+
+def resolve_dotnet_build(user_id, requested=None):
+    """Итоговое решение о сборке .NET для проверки.
+
+    Сборка идёт только у администратора. Флажок в окне проверки может её
+    выключить (requested=False), но включить для обычного пользователя не может.
+    """
+    return user_allows_dotnet_build(user_id) and requested is not False
+
+
 def run_job(
     job_id, repo_url, branch, git_token, project_key=None, cancel_event=None,
-    user_id=None, repo_key=None,
+    user_id=None, repo_key=None, allow_dotnet_build=None,
 ):
     global _active_job_id
     started = time.monotonic()
@@ -713,6 +735,11 @@ def run_job(
         def notify_stage(stage, message):
             update_job(job_id, stage=stage, message=message)
 
+        # Сборка .NET (dotnet build) выполняет код из репозитория. Разрешаем её
+        # только при проверке пользователем с ролью «admin». Администратор может
+        # выключить сборку для этой проверки флажком (allow_dotnet_build=False).
+        allow_dotnet_build = resolve_dotnet_build(user_id, allow_dotnet_build)
+
         ensure_not_cancelled(cancel_event)
         result = pipeline.analyze_source(
             destination,
@@ -726,6 +753,7 @@ def run_job(
             token=git_token or "",
             sonar_timeout=600,
             notify=notify_stage,
+            allow_dotnet_build=allow_dotnet_build,
         )
         payload = result["payload"]
         sonar_error = result["sonar_error"]
@@ -864,15 +892,6 @@ def current_user(request: Request):
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
-
-
-@app.get("/api/public/stats")
-def public_stats():
-    """Публичные счётчики для главной страницы: без входа и без данных пользователей."""
-    try:
-        return auth.public_stats()
-    except Exception:
-        return {"users": 0, "companies": 0, "projects": 0, "checks": 0, "issues": 0}
 
 
 @app.get("/api/public/plans")
@@ -1110,7 +1129,7 @@ def admin_list_users(_admin=Depends(current_admin)):
     return {
         "users": auth.list_users(),
         "roles": auth.list_roles(),
-        "plans": auth.list_plans(),
+        "plans": auth.list_plans(include_admin=True),
         "companies": auth.list_companies(),
     }
 
@@ -1176,8 +1195,6 @@ def admin_create_user(payload: AdminUserCreate, _admin=Depends(current_admin)):
     if auth.user_exists(username):
         raise HTTPException(status_code=409, detail="Такой логин уже занят")
     role = (payload.role or "user").strip().lower()
-    if role == "admin" and payload.plan:
-        raise HTTPException(status_code=400, detail="У администратора нет тарифа")
     if payload.company_id is not None and payload.company_name:
         raise HTTPException(
             status_code=400, detail="Выберите компанию или создайте новую"
@@ -1206,6 +1223,15 @@ def admin_update_user(
     if target is None:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
 
+    requested_role = (
+        payload.role.strip().lower() if payload.role is not None
+        else target["role"]
+    )
+    if payload.plan is not None and requested_role == "admin":
+        raise HTTPException(
+            status_code=400, detail="У администратора тариф автоматический"
+        )
+
     result = dict(target)
     new_role = target["role"]
     if payload.role is not None:
@@ -1229,7 +1255,9 @@ def admin_update_user(
 
     if payload.plan is not None:
         if new_role == "admin":
-            raise HTTPException(status_code=400, detail="У администратора нет тарифа")
+            raise HTTPException(
+                status_code=400, detail="У администратора тариф автоматический"
+            )
         try:
             changed_plan = auth.update_user_plan(
                 user_id, payload.plan, actor_id=admin["id"]
@@ -1497,7 +1525,13 @@ def job_is_active():
 
 
 def enqueue_check(
-    repo_url, branch=None, git_token="", project_key=None, user_id=None, repo_key=None
+    repo_url,
+    branch=None,
+    git_token="",
+    project_key=None,
+    user_id=None,
+    repo_key=None,
+    allow_dotnet_build=None,
 ):
     """Запускает проверку в фоне. Возвращает задачу или None, если API занят."""
     global _active_job_id
@@ -1533,7 +1567,7 @@ def enqueue_check(
         target=run_job,
         args=(
             job_id, repo_url, branch, git_token, project_key, cancel_event,
-            user_id, repo_key,
+            user_id, repo_key, allow_dotnet_build,
         ),
         daemon=True,
     )
@@ -1600,6 +1634,7 @@ def start_check(request: CheckRequest, user=Depends(current_user)):
             project_key=project_key,
             user_id=user["id"],
             repo_key=repo_key,
+            allow_dotnet_build=request.allow_dotnet_build,
         )
     except pipeline.PipelineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
