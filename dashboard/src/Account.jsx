@@ -3,6 +3,83 @@ import { THEMES, applyTheme, getTheme } from './theme';
 import UserMenu from './UserMenu';
 import Footer from './Footer';
 
+function CompanyBlock({ company, companyError, user }) {
+  if (!company) {
+    return (
+      <div className="theme-block">
+        <p className="theme-title">Компания</p>
+        <p className="account-sub">{companyError || 'Загружаю данные компании…'}</p>
+      </div>
+    );
+  }
+  return (
+    <div className="theme-block">
+      <p className="theme-title">Компания</p>
+      <p className="account-sub">
+        <b>{company.name}</b>. Тариф: {company.plan?.title ?? '—'}.
+        Просканировано репозиториев: {company.used_repos ?? 0}
+        {company.plan?.unlimited
+          ? ' — без ограничений.'
+          : ` из ${company.plan?.max_repos ?? '—'}.`}
+      </p>
+      <p className="theme-title account-users-title">
+        Пользователи компании ({company.users.length})
+      </p>
+      <ul className="company-users">
+        {company.users.map((person) => (
+          <li className="company-user" key={person.id}>
+            <span className="user-avatar">
+              {person.username.slice(0, 1).toUpperCase()}
+            </span>
+            <span className="company-user-name">
+              {person.username}
+              {person.id === user.id && <span className="admin-self">это вы</span>}
+            </span>
+            <span className="company-user-role">{person.role_title}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function PlanBlock({ user }) {
+  let content;
+  if (user.plan?.unlimited) {
+    content = (
+      <p className="account-sub">
+        <b>{user.plan.title}</b>: без ограничений на число репозиториев.
+        Просканировано: {user.used_repos ?? 0}.
+      </p>
+    );
+  } else if (user.role === 'admin') {
+    content = (
+      <p className="account-sub">
+        Администратор — без тарифа, ограничений на число репозиториев нет.
+      </p>
+    );
+  } else if (user.plan) {
+    content = (
+      <p className="account-sub">
+        <b>{user.plan.title}</b>: не больше {user.plan.max_repos}{' '}
+        {user.plan.max_repos === 1 ? 'репозитория' : 'репозиториев'}.
+        Просканировано: {user.used_repos ?? 0} из {user.plan.max_repos}.
+        Цена: {user.plan.price_rub > 0 ? `${user.plan.price_rub} ₽/мес.` : 'бесплатно'}.
+        Чтобы проверить новый репозиторий при заполненном лимите, удалите
+        старый проект.
+      </p>
+    );
+  } else {
+    content = <p className="account-sub">Тариф не назначен.</p>;
+  }
+  return (
+    <div className="theme-block">
+      <p className="theme-title">Тариф</p>
+      {content}
+    </div>
+  );
+}
+
 export default function Account({ user, onLogout, onHome, onDashboard, onAdmin }) {
   const [theme, setTheme] = useState(getTheme);
   const [current, setCurrent] = useState('');
@@ -111,68 +188,8 @@ export default function Account({ user, onLogout, onHome, onDashboard, onAdmin }
           дашборд.
         </p>
 
-        <div className="theme-block">
-          <p className="theme-title">Компания</p>
-          {company ? (
-            <>
-              <p className="account-sub">
-                <b>{company.name}</b>. Тариф: {company.plan?.title ?? '—'}.
-                Просканировано репозиториев: {company.used_repos ?? 0}
-                {company.plan?.unlimited
-                  ? ' — без ограничений.'
-                  : ` из ${company.plan?.max_repos ?? '—'}.`}
-              </p>
-              <p className="theme-title account-users-title">
-                Пользователи компании ({company.users.length})
-              </p>
-              <ul className="company-users">
-                {company.users.map((person) => (
-                  <li className="company-user" key={person.id}>
-                    <span className="user-avatar">
-                      {person.username.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="company-user-name">
-                      {person.username}
-                      {person.id === user.id && (
-                        <span className="admin-self">это вы</span>
-                      )}
-                    </span>
-                    <span className="company-user-role">{person.role_title}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <p className="account-sub">
-              {companyError || 'Загружаю данные компании…'}
-            </p>
-          )}
-        </div>
-
-        <div className="theme-block">
-          <p className="theme-title">Тариф</p>
-          {user.plan?.unlimited ? (
-            <p className="account-sub">
-              <b>{user.plan.title}</b>: без ограничений на число репозиториев.
-              Просканировано: {user.used_repos ?? 0}.
-            </p>
-          ) : user.role === 'admin' ? (
-            <p className="account-sub">
-              Администратор — без тарифа, ограничений на число репозиториев нет.
-            </p>
-          ) : user.plan ? (
-            <p className="account-sub">
-              <b>{user.plan.title}</b>: не больше {user.plan.max_repos}{' '}
-              {user.plan.max_repos === 1 ? 'репозитория' : 'репозиториев'}.
-              Просканировано: {user.used_repos ?? 0} из {user.plan.max_repos}.
-              Цена: {user.plan.price_rub > 0 ? `${user.plan.price_rub} ₽/мес.` : 'бесплатно'}.
-              Чтобы проверить новый репозиторий при заполненном лимите, удалите
-              старый проект.
-            </p>
-          ) : (
-            <p className="account-sub">Тариф не назначен.</p>
-          )}
-        </div>
+        <CompanyBlock company={company} companyError={companyError} user={user} />
+        <PlanBlock user={user} />
 
         <div className="theme-block">
           <p className="theme-title">Тема сайта</p>

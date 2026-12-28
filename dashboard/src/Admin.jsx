@@ -73,16 +73,80 @@ function formatAuditDetails(details) {
   return parts.length > 0 ? parts.join('; ') : '—';
 }
 
+function sortIcon(active) {
+  if (active === 'desc') return '↓';
+  if (active === 'asc') return '↑';
+  return '↕';
+}
+
+function sortTitle(active) {
+  if (active === '') return 'Сортировать по убыванию';
+  if (active === 'desc') return 'Сортировать по возрастанию';
+  return 'Отменить фильтр и сортировку';
+}
+
+function nextSortDir(active) {
+  if (active === '') return 'desc';
+  if (active === 'desc') return 'asc';
+  return '';
+}
+
+function actionButtonLabel(busy, editing) {
+  if (busy) return 'Сохраняю…';
+  if (editing) return 'Сохранить';
+  return 'Создать';
+}
+
+function tableEmptyText(total, filtered, emptyText, notFoundText) {
+  if (total === 0) return emptyText;
+  if (filtered === 0) return notFoundText;
+  return '';
+}
+
+function NewUserPlanField({
+  newCompanyId,
+  newRole,
+  newPlan,
+  setNewPlan,
+  companies,
+  plans,
+  assignablePlans,
+  planLimit,
+}) {
+  if (newCompanyId !== '') {
+    const selected = companies.find((item) => String(item.id) === newCompanyId);
+    return (
+      <select value="none" disabled aria-label="Тариф компании">
+        <option value="none">{selected?.plan_title || '—'}</option>
+      </select>
+    );
+  }
+  if (newRole === 'admin') {
+    return (
+      <select value="none" disabled aria-label="Тариф администратора">
+        <option value="none">
+          {plans.find((item) => item.admin_only)?.title || 'Администратор'}{' '}
+          — без лимита (автоматически)
+        </option>
+      </select>
+    );
+  }
+  return (
+    <select value={newPlan} onChange={(event) => setNewPlan(event.target.value)}>
+      {assignablePlans.map((item) => (
+        <option key={item.code} value={item.code}>
+          {item.title} — {planLimit(item)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function ColumnHead({ label, filter, onFilter, sort, field, onSort }) {
   const active = sort.field === field ? sort.dir : '';
-  const icon = active === 'desc' ? '↓' : active === 'asc' ? '↑' : '↕';
-  const nextTitle =
-    active === ''
-      ? 'Сортировать по убыванию'
-      : active === 'desc'
-        ? 'Сортировать по возрастанию'
-        : 'Отменить фильтр и сортировку';
-  const nextDir = active === '' ? 'desc' : active === 'desc' ? 'asc' : '';
+  const icon = sortIcon(active);
+  const nextTitle = sortTitle(active);
+  const nextDir = nextSortDir(active);
   return (
     <span className="admin-head-cell">
       {onFilter && (
@@ -810,6 +874,25 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
     }
   }
 
+  const companiesEmptyText = tableEmptyText(
+    companies.length,
+    filteredCompanies.length,
+    'Компаний пока нет.',
+    'Компании не найдены.',
+  );
+  const reposEmptyText = tableEmptyText(
+    repos.length,
+    filteredRepos.length,
+    'Репозиториев пока нет.',
+    'Репозитории не найдены.',
+  );
+  const auditEmptyText = tableEmptyText(
+    audit.length,
+    filteredAudit.length,
+    'Записей пока нет.',
+    'Записи не найдены.',
+  );
+
   return (
     <div className="page">
       <section className="account-card admin-card">
@@ -956,32 +1039,16 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
             )}
             <label className="account-field">
               <span>Тариф</span>
-              {newCompanyId !== '' ? (
-                <select value="none" disabled aria-label="Тариф компании">
-                  <option value="none">
-                    {companies.find((item) => String(item.id) === newCompanyId)
-                      ?.plan_title || '—'}
-                  </option>
-                </select>
-              ) : newRole === 'admin' ? (
-                <select value="none" disabled aria-label="Тариф администратора">
-                  <option value="none">
-                    {plans.find((item) => item.admin_only)?.title || 'Администратор'}{' '}
-                    — без лимита (автоматически)
-                  </option>
-                </select>
-              ) : (
-                <select
-                  value={newPlan}
-                  onChange={(event) => setNewPlan(event.target.value)}
-                >
-                  {assignablePlans.map((item) => (
-                    <option key={item.code} value={item.code}>
-                      {item.title} — {planLimit(item)}
-                    </option>
-                  ))}
-                </select>
-              )}
+              <NewUserPlanField
+                newCompanyId={newCompanyId}
+                newRole={newRole}
+                newPlan={newPlan}
+                setNewPlan={setNewPlan}
+                companies={companies}
+                plans={plans}
+                assignablePlans={assignablePlans}
+                planLimit={planLimit}
+              />
             </label>
           </div>
           {error && <p className="login-error">{error}</p>}
@@ -1189,11 +1256,8 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
           <div className="admin-usage admin-filter-count">
             показано {filteredCompanies.length} из {companies.length}
           </div>
-          {companies.length === 0 ? (
-            <p className="admin-hint">Компаний пока нет.</p>
-          ) : filteredCompanies.length === 0 ? (
-            <p className="admin-hint">Компании не найдены.</p>
-          ) : (
+          {companiesEmptyText && <p className="admin-hint">{companiesEmptyText}</p>}
+          {!companiesEmptyText && (
             <div className="admin-table-wrap">
               <table className="admin-table">
                 <thead>
@@ -1361,11 +1425,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   Отмена
                 </button>
                 <button type="submit" className="account-submit" disabled={busy}>
-                  {busy
-                    ? 'Сохраняю…'
-                    : editingCompany
-                      ? 'Сохранить'
-                      : 'Создать'}
+                  {actionButtonLabel(busy, editingCompany)}
                 </button>
               </div>
             </form>
@@ -1381,11 +1441,8 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
           <div className="admin-usage admin-filter-count">
             показано {filteredRepos.length} из {repos.length}
           </div>
-          {repos.length === 0 ? (
-            <p className="admin-hint">Репозиториев пока нет.</p>
-          ) : filteredRepos.length === 0 ? (
-            <p className="admin-hint">Репозитории не найдены.</p>
-          ) : (
+          {reposEmptyText && <p className="admin-hint">{reposEmptyText}</p>}
+          {!reposEmptyText && (
             <div className="admin-table-wrap">
             <table className="repo-table">
               <thead>
@@ -1691,11 +1748,7 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
                   Отмена
                 </button>
                 <button type="submit" className="account-submit" disabled={busy}>
-                  {busy
-                    ? 'Сохраняю…'
-                    : editingPlanCode
-                      ? 'Сохранить'
-                      : 'Создать'}
+                  {actionButtonLabel(busy, editingPlanCode)}
                 </button>
               </div>
             </form>
@@ -1710,11 +1763,8 @@ export default function Admin({ user, onHome, onDashboard, onAccount }) {
           <div className="admin-usage admin-filter-count">
             показано {filteredAudit.length} из {audit.length}
           </div>
-          {audit.length === 0 ? (
-            <p className="admin-hint">Записей пока нет.</p>
-          ) : filteredAudit.length === 0 ? (
-            <p className="admin-hint">Записи не найдены.</p>
-          ) : (
+          {auditEmptyText && <p className="admin-hint">{auditEmptyText}</p>}
+          {!auditEmptyText && (
             <div className="admin-table-wrap">
               <table className="admin-table">
                 <thead>

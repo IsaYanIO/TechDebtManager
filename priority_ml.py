@@ -24,6 +24,7 @@ MODEL_PATH = DATA_DIR / "ml" / "priority_model.json"
 LABELED_DIR = DATA_DIR / "ml" / "labeled"
 
 DEFAULT_GITHUB_USER = "IsaYanIO"
+UNKNOWN_TEXT = "неизвестно"
 LEVEL_ORDER = ["low", "medium", "high", "critical"]
 
 FEATURES = [
@@ -102,7 +103,7 @@ def parse_effort_minutes(effort):
     if effort is None:
         return 0.0
     text = str(effort).strip().lower()
-    if not text or text in ("неизвестно", "unknown", "none"):
+    if not text or text in (UNKNOWN_TEXT, "unknown", "none"):
         return 0.0
     total = 0.0
     for value, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(min|h|d)", text):
@@ -159,7 +160,7 @@ def rows_from_data(data):
                 "severity": str(issue.get("severity", "UNKNOWN")),
                 "message": issue.get("message", "Без описания"),
                 "rule": issue.get("rule", "?"),
-                "effort": issue.get("effort") or "неизвестно",
+                "effort": issue.get("effort") or UNKNOWN_TEXT,
                 "source": issue.get("source") or "sonarqube",
             }
         )
@@ -261,7 +262,7 @@ def _repo_name(project_name, data):
     return f"{owner}/{name}" if owner and name else project_name
 
 
-def _project_texts(projects_dir=None):
+def _project_texts():
     """Пары (имя проекта, roadmap.json, sonar_full_data.json) из последних проверок БД."""
     try:
         import auth
@@ -287,6 +288,37 @@ def _project_texts(projects_dir=None):
         raise RuntimeError(f"База данных недоступна: {exc}") from exc
 
 
+def _unknown_issue_row(item):
+    return {
+        "n": 0,
+        "type": str(item.get("type") or "ISSUE"),
+        "file": str(item.get("file") or ""),
+        "line": item.get("line"),
+        "severity": str(item.get("severity") or "UNKNOWN"),
+        "message": str(item.get("message") or ""),
+        "effort": item.get("effort") or UNKNOWN_TEXT,
+        "source": item.get("source") or "sonarqube",
+    }
+
+
+def _labeled_item(item, name, repo, rows, context):
+    risk = _clamp_int(_num(item.get("technical_risk"), 0.0) or 5)
+    business = _clamp_int(_num(item.get("business_criticality"), 0.0) or 5)
+    score = risk * business
+    level = str(item.get("level") or level_from_score(score)).strip().lower()
+    if level not in LEVEL_ORDER:
+        level = level_from_score(score)
+    row = _find_issue(rows, item) or _unknown_issue_row(item)
+    return {
+        "project": name,
+        "repo": repo,
+        "features": context.features(row),
+        "technical_risk": risk,
+        "business_criticality": business,
+        "level": level,
+    }
+
+
 def _examples_from_texts(name, roadmap_text, sonar_text):
     """Примеры одного проекта: (список примеров, запись источника, причина пропуска)."""
     try:
@@ -304,40 +336,17 @@ def _examples_from_texts(name, roadmap_text, sonar_text):
         return [], None, None
     context = FeatureContext(data, rows)
     repo = _repo_name(name, data)
-    project_examples = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        risk = _clamp_int(_num(item.get("technical_risk"), 0.0) or 5)
-        business = _clamp_int(_num(item.get("business_criticality"), 0.0) or 5)
-        level = str(item.get("level") or level_from_score(risk * business)).strip().lower()
-        if level not in LEVEL_ORDER:
-            level = level_from_score(risk * business)
-        row = _find_issue(rows, item)
-        if row is None:
-            row = {
-                "n": 0,
-                "type": str(item.get("type") or "ISSUE"),
-                "file": str(item.get("file") or ""),
-                "line": item.get("line"),
-                "severity": str(item.get("severity") or "UNKNOWN"),
-                "message": str(item.get("message") or ""),
-                "effort": item.get("effort") or "неизвестно",
-                "source": item.get("source") or "sonarqube",
-            }
-        project_examples.append(
-            {
-                "project": name,
-                "repo": repo,
-                "features": context.features(row),
-                "technical_risk": risk,
-                "business_criticality": business,
-                "level": level,
-            }
-        )
-    source = {"project": name, "repo": repo, "examples": len(project_examples)} if project_examples else None
+    project_examples = [
+        _labeled_item(item, name, repo, rows, context)
+        for item in items
+        if isinstance(item, dict)
+    ]
+    source = (
+        {"project": name, "repo": repo, "examples": len(project_examples)}
+        if project_examples
+        else None
+    )
     return project_examples, source, None
-
 
 def _labeled_texts(projects_dir):
     """Файлы разметки из <data>/ml/labeled/*.json (свежая разметка GigaChat/эксперта)."""
@@ -367,7 +376,7 @@ def collect_examples(projects_dir=PROJECTS_DIR):
     examples = []
     sources = []
     skipped = []
-    texts = list(_project_texts(projects_dir)) + _labeled_texts(projects_dir)
+    texts = list(_project_texts()) + _labeled_texts(projects_dir)
     for name, roadmap_text, sonar_text in texts:
         project_examples, source, reason = _examples_from_texts(name, roadmap_text, sonar_text)
         if project_examples:
@@ -589,7 +598,7 @@ def model_summary(model):
     }
 
 
-def _top_factors(model, features, z_values, top_class, limit=2):
+def _top_factors(model, z_values, top_class, limit=2):
     """Признаки, которые сильнее всего поднимают вероятность выбранного класса."""
     classes = model["classes"]
     top_index = classes.index(top_class)
@@ -622,7 +631,7 @@ def predict_rows(model, data, rows=None):
         risk, business, score, level = _predict_from_probs(model, probabilities)
         top_class = max(probabilities, key=probabilities.get)
         confidence = probabilities.get(top_class, 0.0)
-        factors = _top_factors(model, features, z_values, top_class)
+        factors = _top_factors(model, z_values, top_class)
         factor_text = ", ".join(factors) if factors else "остальные факторы"
         reason = (
             f"ML-модель (логистическая регрессия): уровень {level} "

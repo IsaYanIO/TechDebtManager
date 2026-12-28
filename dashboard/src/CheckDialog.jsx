@@ -9,18 +9,18 @@ const STEPS = [
   { id: 'explain', label: 'GigaChat объясняет каждый пункт и предлагает рефакторинг' },
 ];
 
+function detailMessage(detail, status) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) return detail.map((item) => item.msg).join('; ');
+  return `HTTP ${status}`;
+}
+
 async function requestJson(url, options) {
   const response = await fetch(url, options);
   const data = await response.json().catch(() => null);
 
   if (!response.ok) {
-    const detail = data?.detail;
-    const message =
-      typeof detail === 'string'
-        ? detail
-        : Array.isArray(detail)
-          ? detail.map((item) => item.msg).join('; ')
-          : `HTTP ${response.status}`;
+    const message = detailMessage(data?.detail, response.status);
     const error = new Error(message);
     error.status = response.status;
     throw error;
@@ -58,6 +58,43 @@ function formatDuration(rawSeconds) {
   const minutes = Math.floor(total / 60);
   const seconds = total % 60;
   return seconds ? `${minutes} мин ${seconds} с` : `${minutes} мин`;
+}
+
+function stepState(index, job, activeIndex, failed) {
+  if (job?.status === 'done') return 'done';
+  if (failed) {
+    if (activeIndex === -1) return 'idle';
+    if (index < activeIndex) return 'done';
+    return index === activeIndex ? 'error' : 'idle';
+  }
+  if (index < activeIndex) return 'done';
+  return index === activeIndex ? 'active' : 'idle';
+}
+
+function stepSymbol(state, index) {
+  if (state === 'active') return null;
+  if (state === 'done') return '✓';
+  if (state === 'error') return '!';
+  return index + 1;
+}
+
+function checkHint(projectKey) {
+  if (projectKey) {
+    return 'Код репозитория скачается заново, а новый результат добавится в историю этого проекта — предыдущие проверки сохранятся.';
+  }
+  return 'Код скачается в workspace/, SonarQube и Semgrep проверят качество и безопасность, GigaChat объяснит и расставит проблемы по важности.';
+}
+
+function cancelHint(projectKey) {
+  return projectKey
+    ? 'Предыдущий результат проекта остался без изменений.'
+    : 'Результат не сохранён.';
+}
+
+function slaLabel(value) {
+  if (value === true) return 'Да';
+  if (value === false) return 'Нет';
+  return '—';
 }
 
 function stepIndex(job) {
@@ -98,6 +135,185 @@ function repoLabel(url) {
   const clean = String(url).trim().replace(/\.git$/i, '').replace(/\/+$/, '');
   const parts = clean.split('/').filter(Boolean);
   return parts.slice(-2).join('/') || clean;
+}
+
+function CheckProgress({
+  job,
+  elapsed,
+  running,
+  failed,
+  polling,
+  cancelPending,
+  cancelled,
+  projectKey,
+  error,
+  onCancel,
+  onReset,
+  onClose,
+}) {
+  return (
+    <div className="check-progress" aria-busy={running}>
+      <p className="check-repo">{job.repo_url}</p>
+
+      <ol className="steps">
+        {STEPS.map((step, index) => {
+          const state = stepState(index, job, stepIndex(job), failed);
+          const symbol = stepSymbol(state, index);
+          return (
+            <li className={`step ${state}`} key={step.id}>
+              {symbol === null ? (
+                <span className="step-spinner" aria-hidden="true" />
+              ) : (
+                <span className="step-dot">{symbol}</span>
+              )}
+              {step.label}
+            </li>
+          );
+        })}
+      </ol>
+
+      <p className="check-message">
+        {job.message}
+        {running ? ` · ${elapsed} с` : ''}
+      </p>
+
+      {failed && (
+        <>
+          <p className="check-error">{job.message}</p>
+          <button type="button" className="primary" onClick={onReset}>
+            Попробовать снова
+          </button>
+        </>
+      )}
+
+      {job.status === 'done' && (
+        <p className="check-message check-message-busy">
+          <span className="step-spinner" aria-hidden="true" />
+          Готовлю итоги…
+        </p>
+      )}
+
+      {polling && (
+        <button
+          type="button"
+          className="secondary check-cancel"
+          onClick={onCancel}
+          disabled={cancelPending}
+        >
+          {cancelPending ? 'Отменяю…' : 'Отменить проверку'}
+        </button>
+      )}
+
+      {cancelled && (
+        <>
+          <p className="check-hint">{cancelHint(projectKey)}</p>
+          <div className="result-actions">
+            <button type="button" className="primary" onClick={onReset}>
+              Попробовать снова
+            </button>
+            <button type="button" className="secondary" onClick={onClose}>
+              Закрыть
+            </button>
+          </div>
+        </>
+      )}
+      {error && <p className="check-error">{error}</p>}
+    </div>
+  );
+}
+
+function CheckResult({ summary, job, metrics, topFindings, error, onClose, onReset }) {
+  return (
+    <div className="check-result">
+      <p className="check-eyebrow">Итоги проверки</p>
+      <h3>{summary.sonar.project_key}</h3>
+      {job?.result?.profile && (
+        <p className="check-hint">Тип проекта: {job.result.profile}</p>
+      )}
+      {summary.sonar.sonar_error && (
+        <p className="check-hint">
+          SonarQube пропустил часть кода: {summary.sonar.sonar_error}. Находки ниже собрал Semgrep.
+        </p>
+      )}
+
+      <div className="result-grid">
+        <div className="result-card">
+          <p>Проблем объяснено</p>
+          <p>{summary.report.counts.total}</p>
+        </div>
+        <div className="result-card">
+          <p>Критичных</p>
+          <p>{summary.report.counts.critical}</p>
+        </div>
+        <div className="result-card">
+          <p>Баги</p>
+          <p>{metrics.bugs ?? '0'}</p>
+        </div>
+        <div className="result-card">
+          <p>Код-смеллы</p>
+          <p>{metrics.code_smells ?? '0'}</p>
+        </div>
+        <div className="result-card">
+          <p>Покрытие</p>
+          <p>{metrics.coverage ?? '0'}%</p>
+        </div>
+        <div className="result-card">
+          <p>Находок Semgrep</p>
+          <p>{summary.semgrep?.summary?.total ?? job?.result?.semgrep_issues ?? '—'}</p>
+        </div>
+        <div className="result-card">
+          <p>Время проверки</p>
+          <p>{formatDuration(job?.result?.duration_seconds)}</p>
+        </div>
+        <div className="result-card">
+          <p>SLA ≤15 мин</p>
+          <p>{slaLabel(job?.result?.sla_met)}</p>
+        </div>
+      </div>
+
+      {topFindings.length > 0 ? (
+        <ul className="result-findings">
+          {topFindings.map((finding) => (
+            <li className="result-finding" key={finding.id}>
+              <div className="result-finding-top">
+                <span className={`pill priority-${finding.level}`}>
+                  {LEVELS[finding.level].label}
+                </span>
+                <span className={`pill ${typeClass(finding.type)}`}>
+                  {finding.typeLabel}
+                </span>
+                <span className="location">
+                  {finding.file}
+                  {finding.line ? `:${finding.line}` : ''}
+                </span>
+              </div>
+              {finding.what && <p>{finding.what}</p>}
+              {finding.recommendation && (
+                <p>
+                  <b>Рекомендация.</b> {finding.recommendation}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="check-hint">
+          SonarQube и Semgrep не нашли проблем — технический долг не обнаружен.
+        </p>
+      )}
+
+      {error && <p className="check-error">{error}</p>}
+
+      <div className="result-actions">
+        <button type="button" className="primary" onClick={onClose}>
+          Открыть дашборд
+        </button>
+        <button type="button" className="secondary" onClick={onReset}>
+          Проверить другой репозиторий
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export default function CheckDialog({
@@ -321,21 +537,7 @@ export default function CheckDialog({
     }
   }
 
-  const activeIndex = stepIndex(job);
   const failed = job?.status === 'error';
-
-  function stateFor(index) {
-    if (job?.status === 'done') return 'done';
-    if (failed) {
-      if (activeIndex === -1) return 'idle';
-      if (index < activeIndex) return 'done';
-      if (index === activeIndex) return 'error';
-      return 'idle';
-    }
-    if (index < activeIndex) return 'done';
-    if (index === activeIndex) return 'active';
-    return 'idle';
-  }
 
   const metrics = summary
     ? Object.fromEntries((summary.sonar.metrics || []).map((metric) => [metric.key, metric.value]))
@@ -454,181 +656,39 @@ export default function CheckDialog({
               {submitting ? 'Запускаю…' : 'Скачать и проверить'}
             </button>
 
-            <p className="check-hint">
-              {projectKey
-                ? 'Код репозитория скачается заново, а новый результат добавится в историю этого проекта — предыдущие проверки сохранятся.'
-                : 'Код скачается в workspace/, SonarQube и Semgrep проверят качество и безопасность, GigaChat объяснит и расставит проблемы по важности.'}
-            </p>
+            <p className="check-hint">{checkHint(projectKey)}</p>
 
             {error && <p className="check-error">{error}</p>}
           </form>
         )}
 
         {job && !summary && (
-          <div className="check-progress" aria-busy={running}>
-            <p className="check-repo">{job.repo_url}</p>
-
-            <ol className="steps">
-              {STEPS.map((step, index) => {
-                const state = stateFor(index);
-                return (
-                  <li className={`step ${state}`} key={step.id}>
-                    {state === 'active' ? (
-                      <span className="step-spinner" aria-hidden="true" />
-                    ) : (
-                      <span className="step-dot">
-                        {state === 'done' ? '✓' : state === 'error' ? '!' : index + 1}
-                      </span>
-                    )}
-                    {step.label}
-                  </li>
-                );
-              })}
-            </ol>
-
-            <p className="check-message">
-              {job.message}
-              {running ? ` · ${elapsed} с` : ''}
-            </p>
-
-            {failed && (
-              <>
-                <p className="check-error">{job.message}</p>
-                <button type="button" className="primary" onClick={reset}>
-                  Попробовать снова
-                </button>
-              </>
-            )}
-
-            {job.status === 'done' && (
-              <p className="check-message check-message-busy">
-                <span className="step-spinner" aria-hidden="true" />
-                Готовлю итоги…
-              </p>
-            )}
-
-            {polling && (
-              <button
-                type="button"
-                className="secondary check-cancel"
-                onClick={handleCancel}
-                disabled={cancelPending}
-              >
-                {cancelPending ? 'Отменяю…' : 'Отменить проверку'}
-              </button>
-            )}
-
-            {cancelled && (
-              <>
-                <p className="check-hint">
-                  {projectKey
-                    ? 'Предыдущий результат проекта остался без изменений.'
-                    : 'Результат не сохранён.'}
-                </p>
-                <div className="result-actions">
-                  <button type="button" className="primary" onClick={reset}>
-                    Попробовать снова
-                  </button>
-                  <button type="button" className="secondary" onClick={onClose}>
-                    Закрыть
-                  </button>
-                </div>
-              </>
-            )}
-            {error && <p className="check-error">{error}</p>}
-          </div>
+          <CheckProgress
+            job={job}
+            elapsed={elapsed}
+            running={running}
+            failed={failed}
+            polling={polling}
+            cancelPending={cancelPending}
+            cancelled={cancelled}
+            projectKey={projectKey}
+            error={error}
+            onCancel={handleCancel}
+            onReset={reset}
+            onClose={onClose}
+          />
         )}
 
         {summary && (
-          <div className="check-result">
-            <p className="check-eyebrow">Итоги проверки</p>
-            <h3>{summary.sonar.project_key}</h3>
-            {job?.result?.profile && (
-              <p className="check-hint">Тип проекта: {job.result.profile}</p>
-            )}
-            {summary.sonar.sonar_error && (
-              <p className="check-hint">
-                SonarQube пропустил часть кода: {summary.sonar.sonar_error}. Находки ниже собрал Semgrep.
-              </p>
-            )}
-
-            <div className="result-grid">
-              <div className="result-card">
-                <p>Проблем объяснено</p>
-                <p>{summary.report.counts.total}</p>
-              </div>
-              <div className="result-card">
-                <p>Критичных</p>
-                <p>{summary.report.counts.critical}</p>
-              </div>
-              <div className="result-card">
-                <p>Баги</p>
-                <p>{metrics.bugs ?? '0'}</p>
-              </div>
-              <div className="result-card">
-                <p>Код-смеллы</p>
-                <p>{metrics.code_smells ?? '0'}</p>
-              </div>
-              <div className="result-card">
-                <p>Покрытие</p>
-                <p>{metrics.coverage ?? '0'}%</p>
-              </div>
-              <div className="result-card">
-                <p>Находок Semgrep</p>
-                <p>{summary.semgrep?.summary?.total ?? job?.result?.semgrep_issues ?? '—'}</p>
-              </div>
-              <div className="result-card">
-                <p>Время проверки</p>
-                <p>{formatDuration(job?.result?.duration_seconds)}</p>
-              </div>
-              <div className="result-card">
-                <p>SLA ≤15 мин</p>
-                <p>{job?.result?.sla_met === true ? 'Да' : job?.result?.sla_met === false ? 'Нет' : '—'}</p>
-              </div>
-            </div>
-
-            {topFindings.length > 0 ? (
-              <ul className="result-findings">
-                {topFindings.map((finding) => (
-                  <li className="result-finding" key={finding.id}>
-                    <div className="result-finding-top">
-                      <span className={`pill priority-${finding.level}`}>
-                        {LEVELS[finding.level].label}
-                      </span>
-                      <span className={`pill ${typeClass(finding.type)}`}>
-                        {finding.typeLabel}
-                      </span>
-                      <span className="location">
-                        {finding.file}
-                        {finding.line ? `:${finding.line}` : ''}
-                      </span>
-                    </div>
-                    {finding.what && <p>{finding.what}</p>}
-                    {finding.recommendation && (
-                      <p>
-                        <b>Рекомендация.</b> {finding.recommendation}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="check-hint">
-                SonarQube и Semgrep не нашли проблем — технический долг не обнаружен.
-              </p>
-            )}
-
-            {error && <p className="check-error">{error}</p>}
-
-            <div className="result-actions">
-              <button type="button" className="primary" onClick={onClose}>
-                Открыть дашборд
-              </button>
-              <button type="button" className="secondary" onClick={reset}>
-                Проверить другой репозиторий
-              </button>
-            </div>
-          </div>
+          <CheckResult
+            summary={summary}
+            job={job}
+            metrics={metrics}
+            topFindings={topFindings}
+            error={error}
+            onClose={onClose}
+            onReset={reset}
+          />
         )}
       </section>
     </div>

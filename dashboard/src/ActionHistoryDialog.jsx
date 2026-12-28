@@ -22,28 +22,29 @@ function formatDuration(rawSeconds) {
   return seconds ? `${minutes} мин ${seconds} с` : `${minutes} мин`;
 }
 
+function describeScanAction(details) {
+  const parts = [];
+  if (details.branch) parts.push(`ветка ${details.branch}`);
+  if (details.run) parts.push(`проверка ${details.run}`);
+  if (details.issues !== null && details.issues !== undefined) {
+    parts.push(`проблем: ${details.issues}`);
+  }
+  if (details.duration_seconds !== null && details.duration_seconds !== undefined) {
+    parts.push(`длительность: ${formatDuration(details.duration_seconds)}`);
+  }
+  if (details.sla_met === true) parts.push('SLA ≤15 мин: да');
+  if (details.sla_met === false) parts.push('SLA ≤15 мин: нет');
+  return parts.join(' · ');
+}
+
 function describeAction(entry) {
   const details = entry.details || {};
-  if (entry.action === 'repo.scan') {
-    const parts = [];
-    if (details.branch) parts.push(`ветка ${details.branch}`);
-    if (details.run) parts.push(`проверка ${details.run}`);
-    if (details.issues !== null && details.issues !== undefined) {
-      parts.push(`проблем: ${details.issues}`);
-    }
-    if (details.duration_seconds !== null && details.duration_seconds !== undefined) {
-      parts.push(`длительность: ${formatDuration(details.duration_seconds)}`);
-    }
-    if (details.sla_met === true) parts.push('SLA ≤15 мин: да');
-    if (details.sla_met === false) parts.push('SLA ≤15 мин: нет');
-    return parts.join(' · ');
-  }
+  if (entry.action === 'repo.scan') return describeScanAction(details);
   if (entry.action === 'repo.access_grant' || entry.action === 'repo.access_revoke') {
     return details.username ? `Пользователь: ${details.username}` : '';
   }
   return '';
 }
-
 export default function ActionHistoryDialog({ open, projectLabel, projectKey, onClose }) {
   const [actions, setActions] = useState([]);
   const [loading, setLoading] = useState(false);

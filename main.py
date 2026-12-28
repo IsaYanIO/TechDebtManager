@@ -77,13 +77,27 @@ SEVERITY_ORDER = {"BLOCKER": 0, "CRITICAL": 1, "MAJOR": 2, "MINOR": 3, "INFO": 4
 DEFAULT_PROJECT_KEY = "TechDebtManager"
 
 
+CANCEL_MESSAGE = "Проверка отменена"
+TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
+SONAR_WORK_DIRNAME = ".scannerwork"
+REPORT_TASK_FILENAME = "report-task.txt"
+UNKNOWN_TEXT = "неизвестно"
+NO_LANGUAGES_TEXT = "нет языков"
+CPP_LANGUAGE = "C/C++"
+VBPROJ_SUFFIX = ".vbproj"
+CSPROJ_SUFFIX = ".csproj"
+PYPROJECT_NAME = "pyproject.toml"
+REQUIREMENTS_NAME = "requirements.txt"
+GODOT_PROJECT = "project.godot"
+
+
 class JobCancelled(Exception):
     """Проверка отменена пользователем."""
 
 
 def _check_cancel(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
-        raise JobCancelled("Проверка отменена")
+        raise JobCancelled(CANCEL_MESSAGE)
 
 
 def _wait_cancel(cancel_event, seconds):
@@ -92,7 +106,7 @@ def _wait_cancel(cancel_event, seconds):
         time.sleep(seconds)
         return
     if cancel_event.wait(seconds):
-        raise JobCancelled("Проверка отменена")
+        raise JobCancelled(CANCEL_MESSAGE)
 
 
 def _call_with_cancel(func, cancel_event=None):
@@ -104,14 +118,14 @@ def _call_with_cancel(func, cancel_event=None):
     def worker():
         try:
             outcome["value"] = func()
-        except BaseException as exc:  # noqa: BLE001 — передаём ошибку в основной поток
+        except Exception as exc:  # передаём ошибку в основной поток
             outcome["error"] = exc
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     while thread.is_alive():
         if cancel_event.is_set():
-            raise JobCancelled("Проверка отменена")
+            raise JobCancelled(CANCEL_MESSAGE)
         thread.join(0.3)
     if "error" in outcome:
         raise outcome["error"]
@@ -140,7 +154,7 @@ def run_process(command, cancel_event=None, timeout=None, **kwargs):
             if cancel_event.is_set():
                 process.kill()
                 process.communicate()
-                raise JobCancelled("Проверка отменена")
+                raise JobCancelled(CANCEL_MESSAGE)
             if deadline is not None and time.monotonic() >= deadline:
                 process.kill()
                 process.communicate()
@@ -349,14 +363,7 @@ def branch_candidates_from_url(repo_url):
     return ["/".join(tail[:size]) for size in range(len(tail), 0, -1)]
 
 
-def clone_repository(
-    repo_url, destination=None, token="", branch=None, force=False, cancel_event=None
-):
-    """Скачивает код репозитория GitHub/GitLab в workspace/<repo> (или в destination)."""
-    _check_cancel(cancel_event)
-    host, owner, repo = parse_repo_url(repo_url)
-    token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
-
+def _validate_branch_name(branch):
     if branch and (
         branch.startswith("-")
         or ".." in branch
@@ -364,12 +371,8 @@ def clone_repository(
     ):
         raise PipelineError(f"Некорректное имя ветки: {branch!r}")
 
-    dest = (
-        Path(destination).expanduser().resolve()
-        if destination
-        else (WORKSPACE_DIR / repo).resolve()
-    )
 
+def _prepare_destination(dest, force):
     if dest.exists() and any(dest.iterdir()):
         inside_workspace = WORKSPACE_DIR.resolve() in dest.parents
         if not (force or inside_workspace):
@@ -378,19 +381,41 @@ def clone_repository(
             )
         log(f"♻️  Очищаю {dest}")
         shutil.rmtree(dest)
-
     dest.mkdir(parents=True, exist_ok=True)
+
+
+def _clone_first_available(host, owner, repo, dest, token, candidates, cancel_event):
+    for candidate in candidates:
+        if git_clone(host, owner, repo, dest, token, candidate, cancel_event=cancel_event):
+            log(f"✅ Репозиторий скачан: {dest} (ветка {candidate})")
+            return True
+        if dest.exists():
+            shutil.rmtree(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+    return False
+
+
+def clone_repository(
+    repo_url, destination=None, token="", branch=None, force=False, cancel_event=None
+):
+    """Скачивает код репозитория GitHub/GitLab в workspace/<repo> (или в destination)."""
+    _check_cancel(cancel_event)
+    host, owner, repo = parse_repo_url(repo_url)
+    token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
+    _validate_branch_name(branch)
+
+    dest = (
+        Path(destination).expanduser().resolve()
+        if destination
+        else (WORKSPACE_DIR / repo).resolve()
+    )
+    _prepare_destination(dest, force)
     log(f"📥 Копирование {owner}/{repo} ({host}) -> {dest}")
 
     # Ссылка вида .../tree/<ветка> задаёт ветку, если она не указана явно.
     candidates = [branch] if branch else branch_candidates_from_url(repo_url)
-    for candidate in candidates:
-        if git_clone(host, owner, repo, dest, token, candidate, cancel_event=cancel_event):
-            log(f"✅ Репозиторий скачан: {dest} (ветка {candidate})")
-            return dest
-        if dest.exists():
-            shutil.rmtree(dest)
-            dest.mkdir(parents=True, exist_ok=True)
+    if _clone_first_available(host, owner, repo, dest, token, candidates, cancel_event):
+        return dest
 
     branch = candidates[-1] if candidates else None
     log("⚠️  git clone не удался — скачиваю архив репозитория")
@@ -398,7 +423,6 @@ def clone_repository(
     download_archive(host, owner, repo, branch, token, dest, cancel_event=cancel_event)
     log(f"✅ Архив распакован: {dest}")
     return dest
-
 
 def git_clone(host, owner, repo, dest, token, branch, cancel_event=None):
     git = shutil.which("git")
@@ -494,6 +518,36 @@ def iso_to_timestamp(value):
     return int(parsed.timestamp())
 
 
+def _commit_api_request(host, owner, repo, branch, token, headers):
+    if _is_github_host(host):
+        url = f"https://api.github.com/repos/{owner}/{repo}/commits"
+        params = {"per_page": 1}
+        if branch:
+            params["sha"] = branch
+        if token:
+            headers["Authorization"] = f"token {token}"
+        return url, params
+    project = quote(f"{owner}/{repo}", safe="")
+    url = f"https://{host}/api/v4/projects/{project}/repository/commits"
+    params = {"per_page": 1}
+    if branch:
+        params["ref_name"] = branch
+    if token:
+        headers["PRIVATE-TOKEN"] = token
+    return url, params
+
+
+def _commit_timestamp(commit):
+    first = commit or {}
+    inner = first.get("commit") or {}
+    return iso_to_timestamp(
+        (inner.get("committer") or {}).get("date")
+        or (inner.get("author") or {}).get("date")
+        or first.get("committed_date")
+        or first.get("created_at")
+    )
+
+
 def api_last_commit_seconds(repo_url, branch=None, token=""):
     """Время последнего коммита из API GitHub/GitLab (если git недоступен)."""
     if requests is None:
@@ -506,41 +560,16 @@ def api_last_commit_seconds(repo_url, branch=None, token=""):
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
     send_token = bool(token) and _host_allows_token(host)
     headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
-
-    if _is_github_host(host):
-        url = f"https://api.github.com/repos/{owner}/{repo}/commits"
-        params = {"per_page": 1}
-        if branch:
-            params["sha"] = branch
-        if send_token:
-            headers["Authorization"] = f"token {token}"
-    else:
-        project = quote(f"{owner}/{repo}", safe="")
-        url = f"https://{host}/api/v4/projects/{project}/repository/commits"
-        params = {"per_page": 1}
-        if branch:
-            params["ref_name"] = branch
-        if send_token:
-            headers["PRIVATE-TOKEN"] = token
-
+    url, params = _commit_api_request(
+        host, owner, repo, branch, token if send_token else "", headers
+    )
     try:
-        response = request_get(url, params=params, headers=headers, timeout=30)
-        commits = response.json()
+        commits = request_get(url, params=params, headers=headers, timeout=30).json()
     except (requests.RequestException, ValueError):
         return None
-
     if not isinstance(commits, list) or not commits:
         return None
-
-    first = commits[0] or {}
-    commit = first.get("commit") or {}
-    return iso_to_timestamp(
-        (commit.get("committer") or {}).get("date")
-        or (commit.get("author") or {}).get("date")
-        or first.get("committed_date")
-        or first.get("created_at")
-    )
-
+    return _commit_timestamp(commits[0])
 
 def last_commit_seconds(source=None, repo_url="", branch=None, token=""):
     """Время последнего коммита репозитория: git в скачанном коде, иначе API."""
@@ -602,6 +631,155 @@ def _average_merge_hours(requests_list):
     return round(sum(durations) / len(durations), 1)
 
 
+def _api_get_json(url, headers, params=None):
+    try:
+        response = request_get(url, headers=headers, params=params, timeout=30)
+        return response.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def _api_get_parallel(tasks, headers):
+    """Запрашивает несколько адресов API одновременно."""
+    if not tasks:
+        return {}
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+        futures = {
+            name: pool.submit(_api_get_json, url, headers, params)
+            for name, (url, params) in tasks.items()
+        }
+        for name, future in futures.items():
+            try:
+                results[name] = future.result()
+            except Exception:  # noqa: BLE001 — одна ошибка не ломает сбор метрик
+                results[name] = None
+    return results
+
+
+def _github_authors(commits):
+    return {
+        (
+            (item.get("author") or {}).get("login")
+            or (item.get("commit") or {}).get("author", {}).get("email")
+            or item.get("sha")
+        )
+        for item in commits
+        if isinstance(item, dict)
+    }
+
+
+def _collect_github_metrics(owner, repo, headers, branch, since_iso):
+    api = "https://api.github.com"
+    commit_params = {"since": since_iso, "per_page": 100}
+    if branch:
+        commit_params["sha"] = branch
+    fetched = _api_get_parallel(
+        {
+            "info": (f"{api}/repos/{owner}/{repo}", None),
+            "commits": (f"{api}/repos/{owner}/{repo}/commits", commit_params),
+            "contributors": (f"{api}/repos/{owner}/{repo}/contributors", {"per_page": 100}),
+            "pulls": (
+                f"{api}/repos/{owner}/{repo}/pulls",
+                {"state": "all", "per_page": 100, "sort": "updated", "direction": "desc"},
+            ),
+        },
+        headers,
+    )
+    info = fetched.get("info")
+    if not isinstance(info, dict):
+        log(f"⚠️  GitHub API не отдал метрики для {owner}/{repo}")
+        return None
+    commits = fetched.get("commits") or []
+    contributors = fetched.get("contributors") or []
+    pulls = fetched.get("pulls") or []
+    return {
+        "provider": "github",
+        "repo": f"{owner}/{repo}",
+        "default_branch": info.get("default_branch"),
+        "stars": info.get("stargazers_count"),
+        "forks": info.get("forks_count"),
+        "open_issues": info.get("open_issues_count"),
+        "language": info.get("language"),
+        "created_at": info.get("created_at"),
+        "pushed_at": info.get("pushed_at"),
+        "commits_last_90_days": len(commits),
+        "active_authors_last_90_days": len(_github_authors(commits)),
+        "contributors": len(contributors),
+        "pull_requests_recent": len(pulls),
+        "open_pull_requests_recent": sum(
+            1 for item in pulls if isinstance(item, dict) and item.get("state") == "open"
+        ),
+        "avg_merge_hours": _average_merge_hours(pulls),
+    }
+
+
+def _gitlab_open_issues(issue_stats, info):
+    if isinstance(issue_stats, dict):
+        opened = ((issue_stats.get("statistics") or {}).get("counts") or {}).get("opened")
+        if opened:
+            return opened
+    return info.get("open_issues_count")
+
+
+def _collect_gitlab_metrics(host, owner, repo, headers, branch, since_iso):
+    api = f"https://{host}/api/v4"
+    project = quote(f"{owner}/{repo}", safe="")
+    commit_params = {"since": since_iso, "per_page": 100}
+    if branch:
+        commit_params["ref_name"] = branch
+    fetched = _api_get_parallel(
+        {
+            "info": (f"{api}/projects/{project}", None),
+            "commits": (f"{api}/projects/{project}/repository/commits", commit_params),
+            "contributors": (
+                f"{api}/projects/{project}/repository/contributors",
+                {"per_page": 100},
+            ),
+            "merges": (
+                f"{api}/projects/{project}/merge_requests",
+                {"state": "merged", "per_page": 100, "order_by": "updated_at"},
+            ),
+            "opened": (
+                f"{api}/projects/{project}/merge_requests",
+                {"state": "opened", "per_page": 100},
+            ),
+            "issue_stats": (f"{api}/projects/{project}/issues_statistics", None),
+        },
+        headers,
+    )
+    info = fetched.get("info")
+    if not isinstance(info, dict):
+        log(f"⚠️  GitLab API не отдал метрики для {owner}/{repo}")
+        return None
+    commits = fetched.get("commits") or []
+    contributors = fetched.get("contributors") or []
+    merges = fetched.get("merges") or []
+    opened = fetched.get("opened") or []
+    authors = {
+        item.get("author_name") or item.get("author_email") or item.get("id")
+        for item in commits
+        if isinstance(item, dict)
+    }
+    return {
+        "provider": "gitlab",
+        "repo": f"{owner}/{repo}",
+        "default_branch": info.get("default_branch"),
+        "stars": info.get("star_count"),
+        "forks": info.get("forks_count"),
+        "open_issues": _gitlab_open_issues(fetched.get("issue_stats") or {}, info),
+        "language": None,
+        "created_at": info.get("created_at"),
+        "pushed_at": info.get("last_activity_at"),
+        "commits_last_90_days": len(commits),
+        "active_authors_last_90_days": len(authors),
+        "contributors": len(contributors),
+        "merge_requests_recent": len(merges),
+        "open_merge_requests_recent": len(opened),
+        "avg_merge_hours": _average_merge_hours(merges),
+    }
+
+
 def collect_repo_metrics(repo_url, branch=None, token=""):
     """Собирает метрики активности репозитория из GitHub/GitLab API.
 
@@ -618,147 +796,20 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
     token = token or read_setting("GIT_TOKEN") or read_setting("GITHUB_TOKEN")
     send_token = bool(token) and _host_allows_token(host)
     headers = {"User-Agent": "TechDebtManager", "Accept": "application/json"}
-    is_github = _is_github_host(host)
     since_iso = (datetime.now(timezone.utc) - timedelta(days=90)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
 
-    def get_json(url, params=None):
-        try:
-            response = request_get(url, headers=headers, params=params, timeout=30)
-            return response.json()
-        except (requests.RequestException, ValueError):
-            return None
-
-    def get_json_parallel(tasks):
-        """Запрашивает несколько адресов API одновременно."""
-        if not tasks:
-            return {}
-        results = {}
-        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
-            futures = {
-                name: pool.submit(get_json, url, params)
-                for name, (url, params) in tasks.items()
-            }
-            for name, future in futures.items():
-                try:
-                    results[name] = future.result()
-                except Exception:  # noqa: BLE001 — одна ошибка не ломает сбор метрик
-                    results[name] = None
-        return results
-
-    if is_github:
-        api = "https://api.github.com"
+    if _is_github_host(host):
         if send_token:
             headers["Authorization"] = f"token {token}"
-        commit_params = {"since": since_iso, "per_page": 100}
-        if branch:
-            commit_params["sha"] = branch
-        fetched = get_json_parallel(
-            {
-                "info": (f"{api}/repos/{owner}/{repo}", None),
-                "commits": (f"{api}/repos/{owner}/{repo}/commits", commit_params),
-                "contributors": (f"{api}/repos/{owner}/{repo}/contributors", {"per_page": 100}),
-                "pulls": (
-                    f"{api}/repos/{owner}/{repo}/pulls",
-                    {"state": "all", "per_page": 100, "sort": "updated", "direction": "desc"},
-                ),
-            }
-        )
-        info = fetched.get("info")
-        if not isinstance(info, dict):
-            log(f"⚠️  GitHub API не отдал метрики для {owner}/{repo}")
-            return {}
-        commits = fetched.get("commits") or []
-        contributors = fetched.get("contributors") or []
-        pulls = fetched.get("pulls") or []
-
-        authors = {
-            ((item.get("author") or {}).get("login") or (item.get("commit") or {}).get("author", {}).get("email") or item.get("sha"))
-            for item in commits
-            if isinstance(item, dict)
-        }
-        metrics = {
-            "provider": "github",
-            "repo": f"{owner}/{repo}",
-            "default_branch": info.get("default_branch"),
-            "stars": info.get("stargazers_count"),
-            "forks": info.get("forks_count"),
-            "open_issues": info.get("open_issues_count"),
-            "language": info.get("language"),
-            "created_at": info.get("created_at"),
-            "pushed_at": info.get("pushed_at"),
-            "commits_last_90_days": len(commits),
-            "active_authors_last_90_days": len(authors),
-            "contributors": len(contributors),
-            "pull_requests_recent": len(pulls),
-            "open_pull_requests_recent": sum(1 for item in pulls if isinstance(item, dict) and item.get("state") == "open"),
-            "avg_merge_hours": _average_merge_hours(pulls),
-        }
+        metrics = _collect_github_metrics(owner, repo, headers, branch, since_iso)
     else:
-        api = f"https://{host}/api/v4"
         if send_token:
             headers["PRIVATE-TOKEN"] = token
-        project = quote(f"{owner}/{repo}", safe="")
-        commit_params = {"since": since_iso, "per_page": 100}
-        if branch:
-            commit_params["ref_name"] = branch
-        fetched = get_json_parallel(
-            {
-                "info": (f"{api}/projects/{project}", None),
-                "commits": (f"{api}/projects/{project}/repository/commits", commit_params),
-                "contributors": (
-                    f"{api}/projects/{project}/repository/contributors",
-                    {"per_page": 100},
-                ),
-                "merges": (
-                    f"{api}/projects/{project}/merge_requests",
-                    {"state": "merged", "per_page": 100, "order_by": "updated_at"},
-                ),
-                "opened": (
-                    f"{api}/projects/{project}/merge_requests",
-                    {"state": "opened", "per_page": 100},
-                ),
-                "issue_stats": (f"{api}/projects/{project}/issues_statistics", None),
-            }
-        )
-        info = fetched.get("info")
-        if not isinstance(info, dict):
-            log(f"⚠️  GitLab API не отдал метрики для {owner}/{repo}")
-            return {}
-        commits = fetched.get("commits") or []
-        contributors = fetched.get("contributors") or []
-        merges = fetched.get("merges") or []
-        opened = fetched.get("opened") or []
-        issue_stats = fetched.get("issue_stats") or {}
-        open_issues = (
-            ((issue_stats.get("statistics") or {}).get("counts") or {}).get("opened")
-            if isinstance(issue_stats, dict)
-            else None
-        ) or info.get("open_issues_count")
-
-        authors = {
-            item.get("author_name") or item.get("author_email") or item.get("id")
-            for item in commits
-            if isinstance(item, dict)
-        }
-        metrics = {
-            "provider": "gitlab",
-            "repo": f"{owner}/{repo}",
-            "default_branch": info.get("default_branch"),
-            "stars": info.get("star_count"),
-            "forks": info.get("forks_count"),
-            "open_issues": open_issues,
-            "language": None,
-            "created_at": info.get("created_at"),
-            "pushed_at": info.get("last_activity_at"),
-            "commits_last_90_days": len(commits),
-            "active_authors_last_90_days": len(authors),
-            "contributors": len(contributors),
-            "merge_requests_recent": len(merges),
-            "open_merge_requests_recent": len(opened),
-            "avg_merge_hours": _average_merge_hours(merges),
-        }
+        metrics = _collect_gitlab_metrics(host, owner, repo, headers, branch, since_iso)
+    if metrics is None:
+        return {}
 
     metrics["fetched_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     log(
@@ -769,65 +820,66 @@ def collect_repo_metrics(repo_url, branch=None, token=""):
     )
     return metrics
 
+def _archive_request(host, owner, repo, branch, token, headers):
+    if _is_github_host(host):
+        url = f"https://api.github.com/repos/{owner}/{repo}/tarball"
+        if branch:
+            url += f"/{quote(branch)}"
+        if token and _host_allows_token(host):
+            headers["Authorization"] = f"token {token}"
+        return "tar", url, None
+    project = quote(f"{owner}/{repo}", safe="")
+    url = f"https://{host}/api/v4/projects/{project}/repository/archive.zip"
+    params = {"sha": branch} if branch else None
+    if token and _host_allows_token(host):
+        headers["PRIVATE-TOKEN"] = token
+    return "zip", url, params
+
+
+def _fetch_archive(url, headers, params, archive_path, cancel_event):
+    last_error = None
+    for attempt in range(1, HTTP_RETRIES + 1):
+        _check_cancel(cancel_event)
+        try:
+            with requests.get(
+                url,
+                headers=headers,
+                params=params,
+                stream=True,
+                timeout=180,
+                allow_redirects=True,
+            ) as response:
+                response.raise_for_status()
+                with archive_path.open("wb") as handle:
+                    for chunk in response.iter_content(chunk_size=262144):
+                        _check_cancel(cancel_event)
+                        handle.write(chunk)
+            return
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= HTTP_RETRIES:
+                break
+            delay = HTTP_RETRY_DELAY * (2 ** (attempt - 1))
+            log(
+                f"⚠️  Сбой загрузки: {exc}. Повтор {attempt + 1}/{HTTP_RETRIES} через {delay:.1f} с"
+            )
+            _wait_cancel(cancel_event, delay)
+    raise PipelineError(f"Не удалось скачать архив репозитория: {last_error}") from last_error
+
 
 def download_archive(host, owner, repo, branch, token, dest, cancel_event=None):
     _check_cancel(cancel_event)
     require_requests()
     headers = {"User-Agent": "TechDebtManager"}
-
-    if _is_github_host(host):
-        kind = "tar"
-        url = f"https://api.github.com/repos/{owner}/{repo}/tarball"
-        if branch:
-            url += f"/{quote(branch)}"
-        params = None
-        if token and _host_allows_token(host):
-            headers["Authorization"] = f"token {token}"
-    else:
-        kind = "zip"
-        project = quote(f"{owner}/{repo}", safe="")
-        url = f"https://{host}/api/v4/projects/{project}/repository/archive.zip"
-        params = {"sha": branch} if branch else None
-        if token and _host_allows_token(host):
-            headers["PRIVATE-TOKEN"] = token
-
+    kind, url, params = _archive_request(host, owner, repo, branch, token, headers)
     suffix = ".tar.gz" if kind == "tar" else ".zip"
     with tempfile.TemporaryDirectory() as tmp_dir:
         archive_path = Path(tmp_dir) / f"repository{suffix}"
-        last_error = None
-        for attempt in range(1, HTTP_RETRIES + 1):
-            _check_cancel(cancel_event)
-            try:
-                with requests.get(
-                    url,
-                    headers=headers,
-                    params=params,
-                    stream=True,
-                    timeout=180,
-                    allow_redirects=True,
-                ) as response:
-                    response.raise_for_status()
-                    with archive_path.open("wb") as handle:
-                        for chunk in response.iter_content(chunk_size=262144):
-                            _check_cancel(cancel_event)
-                            handle.write(chunk)
-                last_error = None
-                break
-            except requests.RequestException as exc:
-                last_error = exc
-                if attempt >= HTTP_RETRIES:
-                    break
-                delay = HTTP_RETRY_DELAY * (2 ** (attempt - 1))
-                log(f"⚠️  Сбой загрузки: {exc}. Повтор {attempt + 1}/{HTTP_RETRIES} через {delay:.1f} с")
-                _wait_cancel(cancel_event, delay)
-        if last_error is not None:
-            raise PipelineError(f"Не удалось скачать архив репозитория: {last_error}") from last_error
-
+        _fetch_archive(url, headers, params, archive_path, cancel_event)
         if kind == "tar":
             extract_tar(archive_path, dest)
         else:
             extract_zip(archive_path, dest)
-
 
 def drop_archive_root(names):
     """Определяет единственную корневую папку архива GitHub/GitLab."""
@@ -835,31 +887,37 @@ def drop_archive_root(names):
     return roots.pop() if len(roots) == 1 else None
 
 
+def _archive_member_name(name, root):
+    if root:
+        if name == root or not name.startswith(f"{root}/"):
+            return None
+        name = name[len(root) + 1:]
+    if not name or name.startswith("/") or ".." in Path(name).parts:
+        return None
+    return name
+
+
+def _safe_tar_members(archive):
+    members = archive.getmembers()
+    root = drop_archive_root([member.name for member in members])
+    prepared = []
+    for member in members:
+        name = _archive_member_name(member.name, root)
+        if not name or member.issym() or member.islnk():
+            # Ссылки в архиве не создаём: они могут вывести за пределы папки.
+            continue
+        member.name = name
+        prepared.append(member)
+    return prepared
+
+
 def extract_tar(archive_path, dest):
     with tarfile.open(archive_path) as archive:
-        members = archive.getmembers()
-        root = drop_archive_root([member.name for member in members])
-        prepared = []
-        for member in members:
-            name = member.name
-            if root:
-                if name == root:
-                    continue
-                if not name.startswith(f"{root}/"):
-                    continue
-                name = name[len(root) + 1:]
-            if not name or name.startswith("/") or ".." in Path(name).parts:
-                continue
-            if member.issym() or member.islnk():
-                # Ссылки в архиве не создаём: они могут вывести за пределы папки.
-                continue
-            member.name = name
-            prepared.append(member)
+        prepared = _safe_tar_members(archive)
         try:
             archive.extractall(dest, members=prepared, filter="data")
         except TypeError:  # Python < 3.12
             archive.extractall(dest, members=prepared)
-
 
 def extract_zip(archive_path, dest):
     dest_root = Path(dest).resolve()
@@ -996,7 +1054,7 @@ def collect_sonar_data(
     payload = {
         "project_key": project_key,
         "sonar_url": sonar_url,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated_at": time.strftime(TIMESTAMP_FORMAT),
         "metrics": metrics,
         "issues": issues,
         "repo_metrics": repo_metrics or {},
@@ -1042,7 +1100,7 @@ def write_empty_sonar_data(
     payload = {
         "project_key": project_key,
         "sonar_url": sonar_url,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated_at": time.strftime(TIMESTAMP_FORMAT),
         "metrics": [],
         "issues": [],
         "repo_metrics": repo_metrics or {},
@@ -1098,11 +1156,11 @@ def read_ce_task_id(source, work_dir=None):
     source = Path(source)
     reports = []
     if work_dir:
-        reports.append(Path(work_dir) / "report-task.txt")
-    reports.append(source / ".scannerwork" / "report-task.txt")
+        reports.append(Path(work_dir) / REPORT_TASK_FILENAME)
+    reports.append(source / SONAR_WORK_DIRNAME / REPORT_TASK_FILENAME)
     try:
         # Scanner for MSBuild кладёт отчёт в .sonarqube/out/...
-        reports.extend((source / ".sonarqube").rglob("report-task.txt"))
+        reports.extend((source / ".sonarqube").rglob(REPORT_TASK_FILENAME))
     except OSError:
         pass
 
@@ -1115,6 +1173,70 @@ def read_ce_task_id(source, work_dir=None):
         except OSError:
             continue
     return None
+
+
+def _ce_task_error(task):
+    error = task.get("error") or {}
+    detail = task.get("errorMsg") or error.get("message") or ""
+    message = "SonarQube не смог обработать отчёт"
+    if detail:
+        return PipelineError(f"{message}: {detail}")
+    return PipelineError(f"{message} — смотрите логи задачи в интерфейсе.")
+
+
+def _wait_ce_task(task_id, sonar_url, auth, deadline, cancel_event):
+    url = f"{sonar_url.rstrip('/')}/api/ce/task"
+    while time.time() < deadline:
+        _check_cancel(cancel_event)
+        try:
+            response = requests.get(
+                url, params={"id": task_id}, auth=auth, timeout=15
+            )
+            if response.ok:
+                task = response.json().get("task") or {}
+                status = task.get("status")
+                if status == "SUCCESS":
+                    log("✅ SonarQube обработал отчёт")
+                    return True
+                if status in ("FAILED", "CANCELED"):
+                    raise _ce_task_error(task)
+        except requests.RequestException:
+            pass
+        log("   ... SonarQube обрабатывает отчёт")
+        _wait_cancel(cancel_event, 2)
+    return False
+
+
+def _ce_component_finished(data):
+    """Готова ли обработка отчёта по ответу /api/ce/component."""
+    current = data.get("current") or {}
+    queue = data.get("queue") or []
+    status = current.get("status")
+    if status in ("FAILED", "CANCELED"):
+        raise PipelineError(
+            "SonarQube не смог обработать отчёт — смотрите логи задачи в интерфейсе."
+        )
+    if status == "SUCCESS" and not queue:
+        return True
+    return not current and not queue
+
+
+def _wait_ce_component(project_key, sonar_url, auth, deadline, cancel_event):
+    url = f"{sonar_url.rstrip('/')}/api/ce/component"
+    _wait_cancel(cancel_event, 2)  # даём SonarQube поставить задачу в очередь
+    while time.time() < deadline:
+        _check_cancel(cancel_event)
+        try:
+            response = requests.get(
+                url, params={"component": project_key}, auth=auth, timeout=15
+            )
+            if response.ok and _ce_component_finished(response.json()):
+                return True
+        except requests.RequestException:
+            pass
+        log("   ... SonarQube обрабатывает отчёт")
+        _wait_cancel(cancel_event, 3)
+    return False
 
 
 def wait_for_computation(
@@ -1133,59 +1255,13 @@ def wait_for_computation(
     require_requests()
     auth = (sonar_token, "") if sonar_token else None
     deadline = time.time() + timeout
-
     if task_id:
-        url = f"{sonar_url.rstrip('/')}/api/ce/task"
-        while time.time() < deadline:
-            _check_cancel(cancel_event)
-            try:
-                response = requests.get(url, params={"id": task_id}, auth=auth, timeout=15)
-                if response.ok:
-                    task = response.json().get("task") or {}
-                    status = task.get("status")
-                    if status == "SUCCESS":
-                        log("✅ SonarQube обработал отчёт")
-                        return True
-                    if status in ("FAILED", "CANCELED"):
-                        error = task.get("error") or {}
-                        detail = task.get("errorMsg") or error.get("message") or ""
-                        raise PipelineError(
-                            "SonarQube не смог обработать отчёт"
-                            + (f": {detail}" if detail else " — смотрите логи задачи в интерфейсе.")
-                        )
-            except requests.RequestException:
-                pass
-            log("   ... SonarQube обрабатывает отчёт")
-            _wait_cancel(cancel_event, 2)
+        done = _wait_ce_task(task_id, sonar_url, auth, deadline, cancel_event)
+    else:
+        done = _wait_ce_component(project_key, sonar_url, auth, deadline, cancel_event)
+    if not done:
         log("⚠️  SonarQube всё ещё обрабатывает отчёт — собираю то, что уже доступно")
-        return False
-
-    url = f"{sonar_url.rstrip('/')}/api/ce/component"
-    _wait_cancel(cancel_event, 2)  # даём SonarQube поставить задачу в очередь
-    while time.time() < deadline:
-        _check_cancel(cancel_event)
-        try:
-            response = requests.get(url, params={"component": project_key}, auth=auth, timeout=15)
-            if response.ok:
-                data = response.json()
-                current = data.get("current") or {}
-                queue = data.get("queue") or []
-                status = current.get("status")
-                if status in ("FAILED", "CANCELED"):
-                    raise PipelineError(
-                        "SonarQube не смог обработать отчёт — смотрите логи задачи в интерфейсе."
-                    )
-                if status == "SUCCESS" and not queue:
-                    return True
-                if not current and not queue:
-                    return True
-        except requests.RequestException:
-            pass
-        log("   ... SonarQube обрабатывает отчёт")
-        _wait_cancel(cancel_event, 3)
-    log("⚠️  SonarQube всё ещё обрабатывает отчёт — собираю то, что уже доступно")
-    return False
-
+    return done
 
 def find_compose_command():
     if shutil.which("docker"):
@@ -1265,11 +1341,11 @@ LANGUAGE_BY_SUFFIX = {
     ".xml": "XML",
     ".swift": "Swift",
     ".dart": "Dart",
-    ".c": "C/C++",
-    ".cc": "C/C++",
-    ".cpp": "C/C++",
-    ".h": "C/C++",
-    ".hpp": "C/C++",
+    ".c": CPP_LANGUAGE,
+    ".cc": CPP_LANGUAGE,
+    ".cpp": CPP_LANGUAGE,
+    ".h": CPP_LANGUAGE,
+    ".hpp": CPP_LANGUAGE,
     ".rs": "Rust",
     ".m": "Objective-C",
     ".mm": "Objective-C",
@@ -1289,7 +1365,7 @@ COMMUNITY_LANGUAGES = {
 SEMGREP_LANGUAGES = {
     "Java", "Kotlin", "C#", "JavaScript", "TypeScript", "Vue", "HTML",
     "Python", "PHP", "Go", "Ruby", "Scala", "XML", "Swift", "Dart",
-    "C/C++", "Rust", "Objective-C", "Terraform", "Docker",
+    CPP_LANGUAGE, "Rust", "Objective-C", "Terraform", "Docker",
 }
 
 SCAN_EXCLUSIONS = [
@@ -1307,17 +1383,17 @@ SCAN_EXCLUSIONS = [
     "**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml",
 ]
 
-DOTNET_SUFFIXES = {".sln", ".csproj", ".vbproj", ".fsproj"}
+DOTNET_SUFFIXES = {".sln", CSPROJ_SUFFIX, VBPROJ_SUFFIX, ".fsproj"}
 
 MARKER_NAMES = {
     "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
     "settings.gradle", "settings.gradle.kts", "gradle.properties",
     "AndroidManifest.xml", "pubspec.yaml", "Package.swift", "go.mod",
-    "Gemfile", "composer.json", "requirements.txt", "pyproject.toml", "Pipfile",
+    "Gemfile", "composer.json", REQUIREMENTS_NAME, PYPROJECT_NAME, "Pipfile",
     "CMakeLists.txt", "meson.build", "Makefile", "makefile",
     "Info.plist", "project.pbxproj", "contents.xcworkspacedata",
     "electron-builder.yml", "electron-builder.yaml", "tauri.conf.json",
-    "project.godot", "Chart.yaml", "kustomization.yaml",
+    GODOT_PROJECT, "Chart.yaml", "kustomization.yaml",
 }
 
 
@@ -1353,12 +1429,7 @@ def _marker_text(marker_paths, names, limit_files=12):
     return "\n".join(parts).lower()
 
 
-def detect_project_profile(source):
-    """Определяет стек и тип приложения: мобильное, сайт, десктоп, сервер, игра.
-
-    Возвращает не только языки, но и то, какие из них проверит SonarQube,
-    какие — Semgrep, и какие останутся вне обоих инструментов.
-    """
+def _scan_profile_files(source):
     counts = {}
     markers = set()
     marker_paths = {}
@@ -1381,16 +1452,16 @@ def detect_project_profile(source):
         language = LANGUAGE_BY_SUFFIX.get(suffix)
         if language:
             counts[language] = counts.get(language, 0) + 1
+    return counts, markers, marker_paths
 
-    languages = sorted(counts, key=lambda item: counts[item], reverse=True)
-    language_set = set(languages)
 
+def _project_detect_flags(language_set, markers, marker_paths):
     package_text = _marker_text(marker_paths, ["package.json"])
     gradle_text = _marker_text(
         marker_paths, ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
     )
-    dotnet_text = _marker_text(marker_paths, [".csproj", ".vbproj", ".sln", ".fsproj"])
-    python_text = _marker_text(marker_paths, ["requirements.txt", "pyproject.toml", "Pipfile"])
+    dotnet_text = _marker_text(marker_paths, [CSPROJ_SUFFIX, VBPROJ_SUFFIX, ".sln", ".fsproj"])
+    python_text = _marker_text(marker_paths, [REQUIREMENTS_NAME, PYPROJECT_NAME, "Pipfile"])
 
     react_native = any(
         token in package_text
@@ -1441,68 +1512,88 @@ def detect_project_profile(source):
     has_iac = "Dockerfile" in markers or "Terraform" in language_set or bool(
         markers & {"Chart.yaml", "kustomization.yaml"}
     )
+    return {
+        "react_native": react_native,
+        "electron": electron,
+        "tauri": tauri,
+        "web_framework": web_framework,
+        "android": android,
+        "flutter": flutter,
+        "apple": apple,
+        "dotnet_mobile": dotnet_mobile,
+        "dotnet_desktop": dotnet_desktop,
+        "desktop_python": desktop_python,
+        "has_dotnet": has_dotnet,
+        "has_iac": has_iac,
+    }
 
+
+def _detect_kinds(language_set, markers, flags):
     kinds = []
 
-    def add(kind):
-        if kind not in kinds:
+    def add_if(condition, kind):
+        if condition and kind not in kinds:
             kinds.append(kind)
 
-    if flutter:
-        add("мобильное/кроссплатформенное (Flutter)")
-    if android:
-        add("мобильное (Android)")
-    if dotnet_mobile:
-        add("мобильное/кроссплатформенное (.NET MAUI/Xamarin)")
-    if react_native:
-        add("мобильное (React Native / Expo, Capacitor, Cordova)")
-    if apple:
-        add("мобильное/десктоп (Apple: iOS/macOS)")
-    if "Unity" in markers:
-        add("игра/десктоп (Unity)")
-    if "project.godot" in markers:
-        add("игра/десктоп (Godot)")
-    if electron:
-        add("десктоп (Electron)")
-    if tauri:
-        add("десктоп (Tauri)")
-    if dotnet_desktop:
-        add("десктоп (.NET: WPF/WinForms/Avalonia)")
-    if has_dotnet and not dotnet_mobile and not dotnet_desktop:
-        add("десктоп/сервер (.NET)")
-    if desktop_python:
-        add("десктоп (Python: Qt/Tkinter)")
-    if "C/C++" in language_set:
-        add("десктоп/системное (C/C++)")
-    if "Rust" in language_set and not tauri:
-        add("системное/серверное (Rust)")
+    add_if(flags["flutter"], "мобильное/кроссплатформенное (Flutter)")
+    add_if(flags["android"], "мобильное (Android)")
+    add_if(flags["dotnet_mobile"], "мобильное/кроссплатформенное (.NET MAUI/Xamarin)")
+    add_if(flags["react_native"], "мобильное (React Native / Expo, Capacitor, Cordova)")
+    add_if(flags["apple"], "мобильное/десктоп (Apple: iOS/macOS)")
+    add_if("Unity" in markers, "игра/десктоп (Unity)")
+    add_if(GODOT_PROJECT in markers, "игра/десктоп (Godot)")
+    add_if(flags["electron"], "десктоп (Electron)")
+    add_if(flags["tauri"], "десктоп (Tauri)")
+    add_if(flags["dotnet_desktop"], "десктоп (.NET: WPF/WinForms/Avalonia)")
+    add_if(
+        flags["has_dotnet"] and not flags["dotnet_mobile"] and not flags["dotnet_desktop"],
+        "десктоп/сервер (.NET)",
+    )
+    add_if(flags["desktop_python"], "десктоп (Python: Qt/Tkinter)")
+    add_if(CPP_LANGUAGE in language_set, "десктоп/системное (C/C++)")
+    add_if("Rust" in language_set and not flags["tauri"], "системное/серверное (Rust)")
 
-    if (
+    is_web = (
         "HTML" in language_set
         or "CSS" in language_set
-        or web_framework
+        or flags["web_framework"]
         or (
             language_set & {"JavaScript", "TypeScript", "Vue", "Svelte"}
-            and not react_native
-            and not electron
-            and not tauri
+            and not flags["react_native"]
+            and not flags["electron"]
+            and not flags["tauri"]
         )
-    ):
-        add("сайт (веб)")
+    )
+    add_if(is_web, "сайт (веб)")
 
-    if (
-        ("Python" in language_set and not desktop_python)
+    is_server = (
+        ("Python" in language_set and not flags["desktop_python"])
         or language_set & {"PHP", "Go", "Ruby"}
-        or markers & {"go.mod", "Gemfile", "composer.json", "requirements.txt", "pyproject.toml"}
-    ):
-        add("серверное приложение")
-    if language_set & {"Java", "Kotlin"} and not android:
-        add("JVM (сервер/десктоп)")
-    if has_iac:
-        add("инфраструктура (IaC)")
-    if not kinds and language_set:
-        add("конфигурации и данные")
+        or markers
+        & {"go.mod", "Gemfile", "composer.json", REQUIREMENTS_NAME, PYPROJECT_NAME}
+    )
+    add_if(is_server, "серверное приложение")
+    add_if(
+        language_set & {"Java", "Kotlin"} and not flags["android"],
+        "JVM (сервер/десктоп)",
+    )
+    add_if(flags["has_iac"], "инфраструктура (IaC)")
+    add_if(not kinds and bool(language_set), "конфигурации и данные")
+    return kinds
 
+
+def detect_project_profile(source):
+    """Определяет стек и тип приложения: мобильное, сайт, десктоп, сервер, игра.
+
+    Возвращает не только языки, но и то, какие из них проверит SonarQube,
+    какие — Semgrep, и какие останутся вне обоих инструментов.
+    """
+    counts, markers, marker_paths = _scan_profile_files(source)
+    languages = sorted(counts, key=lambda item: counts[item], reverse=True)
+    language_set = set(languages)
+    flags = _project_detect_flags(language_set, markers, marker_paths)
+    kinds = _detect_kinds(language_set, markers, flags)
+    android = flags["android"]
     return {
         "languages": counts,
         "kinds": kinds,
@@ -1521,19 +1612,19 @@ def detect_project_profile(source):
             for language in languages
             if language not in COMMUNITY_LANGUAGES and language not in SEMGREP_LANGUAGES
         ],
-        "dotnet": has_dotnet,
+        "dotnet": flags["has_dotnet"],
         "java_like": bool(language_set & {"Java", "Kotlin"}),
         "android": android,
-        "apple": apple,
+        "apple": flags["apple"],
         "mobile": bool(
-            flutter or android or dotnet_mobile or react_native or apple
+            flags["flutter"] or android or flags["dotnet_mobile"] or flags["react_native"] or flags["apple"]
         ),
         "desktop": bool(
-            electron or tauri or dotnet_desktop or desktop_python or "C/C++" in language_set
-            or "Rust" in language_set or "Unity" in markers or "project.godot" in markers
+            flags["electron"] or flags["tauri"] or flags["dotnet_desktop"]
+            or flags["desktop_python"] or CPP_LANGUAGE in language_set
+            or "Rust" in language_set or "Unity" in markers or GODOT_PROJECT in markers
         ),
     }
-
 
 def _profile_kinds(profile):
     return " + ".join(profile.get("kinds") or []) or "тип не определён"
@@ -1541,7 +1632,7 @@ def _profile_kinds(profile):
 
 def sonar_profile_summary(profile):
     """Описание проекта для этапа SonarQube: только про SonarQube."""
-    sonar = ", ".join(profile.get("supported", [])[:8]) or "нет языков"
+    sonar = ", ".join(profile.get("supported", [])[:8]) or NO_LANGUAGES_TEXT
     summary = f"{_profile_kinds(profile)}; SonarQube проверит: {sonar}"
     if profile.get("unsupported"):
         summary += (
@@ -1554,7 +1645,7 @@ def sonar_profile_summary(profile):
 
 def semgrep_profile_summary(profile):
     """Описание проекта для этапа Semgrep: только про Semgrep."""
-    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or "нет языков"
+    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or NO_LANGUAGES_TEXT
     summary = f"{_profile_kinds(profile)}; Semgrep проверит: {semgrep}"
     if profile.get("not_covered"):
         summary += "; вне проверки обоих инструментов: " + ", ".join(profile["not_covered"])
@@ -1564,8 +1655,8 @@ def semgrep_profile_summary(profile):
 def profile_summary(profile):
     """Короткое описание проекта для логов и прогресса проверки."""
     kinds = " + ".join(profile.get("kinds") or []) or "тип не определён"
-    sonar = ", ".join(profile.get("supported", [])[:8]) or "нет языков"
-    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or "нет языков"
+    sonar = ", ".join(profile.get("supported", [])[:8]) or NO_LANGUAGES_TEXT
+    semgrep = ", ".join(profile.get("semgrep_supported", [])[:10]) or NO_LANGUAGES_TEXT
     summary = f"{kinds}; SonarQube проверит: {sonar}; Semgrep проверит: {semgrep}"
 
     if profile.get("unsupported"):
@@ -1610,7 +1701,7 @@ def find_dotnet_targets(source):
         key=lambda path: len(path.parts),
     )
     projects = sorted(
-        (path for path in targets if path.suffix.lower() in {".csproj", ".vbproj"}),
+        (path for path in targets if path.suffix.lower() in {CSPROJ_SUFFIX, VBPROJ_SUFFIX}),
         key=lambda path: len(path.parts),
     )
     ordered = []
@@ -1626,6 +1717,78 @@ def find_dotnet_target(source):
     """Решение/проект .NET для сборки перед анализом C# и VB.NET."""
     targets = find_dotnet_targets(source)
     return targets[0] if targets else None
+
+
+def _dotnet_scanner_args(project_key, sonar_url, exclusions, work_dir):
+    common = [
+        f"/k:{project_key}",
+        f"/n:{project_key}",
+        f"/d:sonar.host.url={sonar_url}",
+        "/d:sonar.scm.disabled=true",
+        "/d:sonar.sourceEncoding=UTF-8",
+        # Предупреждения компилятора (CS8618, CA1822 и т.п.) — не технический долг:
+        # в дашборд должны попадать правила SonarQube, а не сообщения Roslyn.
+        "/d:sonar.cs.roslyn.ignoreIssues=true",
+        f"/d:sonar.exclusions={exclusions}",
+    ]
+    if work_dir:
+        common.append(f"/d:sonar.working.directory={work_dir}")
+    return common
+
+
+def _run_dotnet_target(target, source, common, environment, output, cancel_event):
+    try:
+        relative = target.relative_to(source)
+    except ValueError:
+        relative = target
+    log(f"🧪 .NET-проект: {relative} — сборка и анализ через Scanner for MSBuild")
+    build_command = [
+        "dotnet",
+        "build",
+        str(target),
+        "--nologo",
+        "-p:EnableWindowsTargeting=true",
+    ]
+    commands = [
+        ("begin", ["dotnet", "sonarscanner", "begin", *common]),
+        ("build", build_command),
+        ("end", ["dotnet", "sonarscanner", "end"]),
+    ]
+
+    begun = False
+    build_result = None
+    last_result = None
+    for stage, command in commands:
+        _check_cancel(cancel_event)
+        log("   " + " ".join(command))
+        result = run_process(
+            command,
+            cancel_event=cancel_event,
+            cwd=str(source),
+            check=False,
+            env=environment,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        last_result = result
+        if stage == "begin":
+            if result.returncode != 0:
+                break
+            begun = True
+        elif stage == "build":
+            build_result = result
+        elif stage == "end" and (build_result is None or build_result.returncode != 0):
+            log(f"⚠️  Сборка {relative} не удалась — пробую следующий проект .NET")
+
+    succeeded = (
+        begun
+        and build_result is not None
+        and build_result.returncode == 0
+        and last_result is not None
+        and last_result.returncode == 0
+    )
+    return succeeded, last_result
 
 
 def run_dotnet_scanner(
@@ -1652,76 +1815,132 @@ def run_dotnet_scanner(
 
     dotnet_env = os.environ.copy()
     dotnet_env["SONAR_TOKEN"] = sonar_token
-    common = [
-        f"/k:{project_key}",
-        f"/n:{project_key}",
-        f"/d:sonar.host.url={sonar_url}",
-        "/d:sonar.scm.disabled=true",
-        "/d:sonar.sourceEncoding=UTF-8",
-        # Предупреждения компилятора (CS8618, CA1822 и т.п.) — не технический долг:
-        # в дашборд должны попадать правила SonarQube, а не сообщения Roslyn.
-        "/d:sonar.cs.roslyn.ignoreIssues=true",
-        f"/d:sonar.exclusions={exclusions}",
-    ]
-    if work_dir:
-        common.append(f"/d:sonar.working.directory={work_dir}")
+    common = _dotnet_scanner_args(project_key, sonar_url, exclusions, work_dir)
 
     last_result = None
     for target in targets[:8]:
-        try:
-            relative = target.relative_to(source)
-        except ValueError:
-            relative = target
-        log(f"🧪 .NET-проект: {relative} — сборка и анализ через Scanner for MSBuild")
-        build_command = [
-            "dotnet",
-            "build",
-            str(target),
-            "--nologo",
-            "-p:EnableWindowsTargeting=true",
-        ]
-        commands = [
-            ("begin", ["dotnet", "sonarscanner", "begin", *common]),
-            ("build", build_command),
-            ("end", ["dotnet", "sonarscanner", "end"]),
-        ]
-
-        begun = False
-        build_result = None
-        for stage, command in commands:
-            _check_cancel(cancel_event)
-            log("   " + " ".join(command))
-            result = run_process(
-                command,
-                cancel_event=cancel_event,
-                cwd=str(source),
-                check=False,
-                env=dotnet_env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            last_result = result
-            if stage == "begin":
-                if result.returncode != 0:
-                    break
-                begun = True
-            elif stage == "build":
-                build_result = result
-            elif stage == "end" and (build_result is None or build_result.returncode != 0):
-                log(f"⚠️  Сборка {relative} не удалась — пробую следующий проект .NET")
-
-        if (
-            begun
-            and build_result is not None
-            and build_result.returncode == 0
-            and last_result is not None
-            and last_result.returncode == 0
-        ):
+        succeeded, last_result = _run_dotnet_target(
+            target, source, common, dotnet_env, output, cancel_event
+        )
+        if succeeded:
             return last_result
 
     log("⚠️  Ни один .NET-проект не собрался — C#/VB проверит Semgrep, остальные файлы — sonar-scanner")
     return last_result
+
+def _try_dotnet_scan(
+    source, project_key, sonar_url, sonar_token, exclusions, output, work_dir,
+    profile, allow_dotnet_build, cancel_event,
+):
+    """Пробует .NET-анализ через сборку. Возвращает (выполнен, task_id)."""
+    if profile["dotnet"] and not allow_dotnet_build:
+        # Сборка dotnet build выполняет команды из файлов проекта
+        # (.csproj, .targets), то есть чужой код. Поэтому она разрешена
+        # только при проверке администратором. Остальным — анализ по файлам.
+        log(
+            "ℹ️ .NET: сборка не запускается (нужна роль администратора), "
+            "анализ только по файлам"
+        )
+    can_build = (
+        allow_dotnet_build
+        and profile["dotnet"]
+        and shutil.which("dotnet")
+        and shutil.which("sonar-scanner")
+    )
+    if not can_build:
+        return False, None
+    dotnet_result = run_dotnet_scanner(
+        source,
+        project_key,
+        sonar_url,
+        sonar_token,
+        ",".join(exclusions),
+        output,
+        cancel_event=cancel_event,
+        work_dir=work_dir,
+    )
+    if dotnet_result is None or dotnet_result.returncode != 0:
+        return False, None
+    # Scanner for MSBuild сам запускает полный анализ (C#/VB + веб).
+    # Второй проход обычного сканера исключил бы .cs из проекта и
+    # закрыл бы уже найденные проблемы C#.
+    log("✅ .NET-анализ завершён — C#/VB и остальные файлы проверены")
+    output.seek(0)
+    sys.stdout.write(output.read())
+    sys.stdout.flush()
+    task_id = read_ce_task_id(source, work_dir)
+    if task_id:
+        log(f"   Задача SonarQube: {task_id}")
+    return True, task_id
+
+
+def _sonar_scanner_parameters(project_key, sonar_url, exclusions, work_dir, profile):
+    parameters = [
+        f"-Dsonar.host.url={sonar_url}",
+        f"-Dsonar.projectKey={project_key}",
+        f"-Dsonar.projectName={project_key}",
+        "-Dsonar.sources=.",
+        "-Dsonar.sourceEncoding=UTF-8",
+        "-Dsonar.scm.disabled=true",
+        f"-Dsonar.exclusions={','.join(exclusions)}",
+        f"-Dsonar.working.directory={work_dir}",
+    ]
+    if profile["java_like"]:
+        # Без собранных классов Java-анализатор падает с AnalysisException
+        # ("please provide compiled classes with sonar.java.binaries"). Собирать
+        # Android/Gradle/Maven проект внутри контейнера нельзя, поэтому отключаем
+        # проверку classpath: правила, которым нужен байткод, будут недоступны.
+        parameters.append("-Dsonar.java.binaries=.")
+        log("ℹ️ Java/Kotlin без собранных классов — анализ по исходникам")
+    return parameters
+
+
+def _run_scanner_process(parameters, source, sonar_url, sonar_token, cancel_event, output):
+    scanner = shutil.which("sonar-scanner")
+    if scanner:
+        log("🧪 Запуск sonar-scanner...")
+        scanner_env = os.environ.copy()
+        scanner_env["SONAR_TOKEN"] = sonar_token
+        return run_process(
+            [scanner, *parameters],
+            cancel_event=cancel_event,
+            cwd=str(source),
+            check=False,
+            env=scanner_env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    docker = shutil.which("docker")
+    if not docker:
+        raise PipelineError(
+            "Не найден sonar-scanner. Установите его локально или запустите "
+            "анализ в контейнере: docker compose run --rm pipeline sonar"
+        )
+    mount_path = str(source).replace("\\", "/")
+    command = [
+        docker,
+        "run",
+        "--rm",
+        "-e",
+        f"SONAR_HOST_URL={sonar_url}",
+        "-e",
+        f"SONAR_TOKEN={sonar_token}",
+        "-v",
+        f"{mount_path}:/usr/src",
+        "sonarsource/sonar-scanner-cli",
+        *parameters,
+    ]
+    log("🧪 Запуск sonar-scanner через Docker...")
+    return run_process(
+        command,
+        cancel_event=cancel_event,
+        check=False,
+        stdout=output,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
 
 def run_sonar_scanner(
     source,
@@ -1737,7 +1956,7 @@ def run_sonar_scanner(
     _check_cancel(cancel_event)
     source = Path(source).resolve()
     # Хвосты прерванного скана (.scannerwork/.sonartmp) ломают следующий запуск.
-    shutil.rmtree(source / ".scannerwork", ignore_errors=True)
+    shutil.rmtree(source / SONAR_WORK_DIRNAME, ignore_errors=True)
     work_dir = sonar_working_directory(project_key)
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1747,111 +1966,19 @@ def run_sonar_scanner(
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
         exclusions = list(SCAN_EXCLUSIONS)
+        used_dotnet, task_id = _try_dotnet_scan(
+            source, project_key, sonar_url, sonar_token, exclusions, output,
+            work_dir, profile, allow_dotnet_build, cancel_event,
+        )
+        if used_dotnet:
+            return task_id
 
-        if profile["dotnet"] and not allow_dotnet_build:
-            # Сборка dotnet build выполняет команды из файлов проекта
-            # (.csproj, .targets), то есть чужой код. Поэтому она разрешена
-            # только при проверке администратором. Остальным — анализ по файлам.
-            log(
-                "ℹ️ .NET: сборка не запускается (нужна роль администратора), "
-                "анализ только по файлам"
-            )
-        if (
-            allow_dotnet_build
-            and profile["dotnet"]
-            and shutil.which("dotnet")
-            and shutil.which("sonar-scanner")
-        ):
-            dotnet_result = run_dotnet_scanner(
-                source,
-                project_key,
-                sonar_url,
-                sonar_token,
-                ",".join(exclusions),
-                output,
-                cancel_event=cancel_event,
-                work_dir=work_dir,
-            )
-            if dotnet_result is not None and dotnet_result.returncode == 0:
-                # Scanner for MSBuild сам запускает полный анализ (C#/VB + веб).
-                # Второй проход обычного сканера исключил бы .cs из проекта и
-                # закрыл бы уже найденные проблемы C#.
-                log("✅ .NET-анализ завершён — C#/VB и остальные файлы проверены")
-                output.seek(0)
-                sys.stdout.write(output.read())
-                sys.stdout.flush()
-
-                task_id = read_ce_task_id(source, work_dir)
-                if task_id:
-                    log(f"   Задача SonarQube: {task_id}")
-                return task_id
-
-        parameters = [
-            f"-Dsonar.host.url={sonar_url}",
-            f"-Dsonar.projectKey={project_key}",
-            f"-Dsonar.projectName={project_key}",
-            "-Dsonar.sources=.",
-            "-Dsonar.sourceEncoding=UTF-8",
-            "-Dsonar.scm.disabled=true",
-            f"-Dsonar.exclusions={','.join(exclusions)}",
-            f"-Dsonar.working.directory={work_dir}",
-        ]
-
-        if profile["java_like"]:
-            # Без собранных классов Java-анализатор падает с AnalysisException
-            # ("please provide compiled classes with sonar.java.binaries"). Собирать
-            # Android/Gradle/Maven проект внутри контейнера нельзя, поэтому отключаем
-            # проверку classpath: правила, которым нужен байткод, будут недоступны.
-            parameters.append("-Dsonar.java.binaries=.")
-            log("ℹ️ Java/Kotlin без собранных классов — анализ по исходникам")
-
-        scanner = shutil.which("sonar-scanner")
-        if scanner:
-            log("🧪 Запуск sonar-scanner...")
-            scanner_env = os.environ.copy()
-            scanner_env["SONAR_TOKEN"] = sonar_token
-            result = run_process(
-                [scanner, *parameters],
-                cancel_event=cancel_event,
-                cwd=str(source),
-                check=False,
-                env=scanner_env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-        else:
-            docker = shutil.which("docker")
-            if not docker:
-                raise PipelineError(
-                    "Не найден sonar-scanner. Установите его локально или запустите "
-                    "анализ в контейнере: docker compose run --rm pipeline sonar"
-                )
-
-            mount_path = str(source).replace("\\", "/")
-            command = [
-                docker,
-                "run",
-                "--rm",
-                "-e",
-                f"SONAR_HOST_URL={sonar_url}",
-                "-e",
-                f"SONAR_TOKEN={sonar_token}",
-                "-v",
-                f"{mount_path}:/usr/src",
-                "sonarsource/sonar-scanner-cli",
-                *parameters,
-            ]
-            log("🧪 Запуск sonar-scanner через Docker...")
-            result = run_process(
-                command,
-                cancel_event=cancel_event,
-                check=False,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-
+        parameters = _sonar_scanner_parameters(
+            project_key, sonar_url, exclusions, work_dir, profile
+        )
+        result = _run_scanner_process(
+            parameters, source, sonar_url, sonar_token, cancel_event, output
+        )
         output.seek(0)
         log_text = output.read()
 
@@ -1870,6 +1997,97 @@ def run_sonar_scanner(
         log(f"   Задача SonarQube: {task_id}")
     return task_id
 
+def _semgrep_worker(source, project_key, timeout, cancel_event, profile, state):
+    try:
+        run_semgrep(
+            source,
+            project_key=project_key,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            profile=profile,
+        )
+    except JobCancelled as exc:
+        state["cancelled"] = exc
+    except PipelineError as exc:
+        state["error"] = str(exc)
+    except Exception as exc:  # noqa: BLE001 — Semgrep не должен валить проверку
+        state["error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _scan_with_sonar(
+    source, project_key, sonar_url, sonar_token, cancel_event, profile,
+    allow_dotnet_build, sonar_timeout, stage,
+):
+    """Запускает sonar-scanner и ждёт Compute Engine. Возвращает текст ошибки."""
+    try:
+        task_id = run_sonar_scanner(
+            source,
+            project_key,
+            sonar_url,
+            sonar_token,
+            cancel_event=cancel_event,
+            profile=profile,
+            allow_dotnet_build=allow_dotnet_build,
+        )
+        stage("collecting", "Собираю метрики SonarQube")
+        wait_for_computation(
+            project_key,
+            sonar_url,
+            sonar_token,
+            sonar_timeout,
+            task_id,
+            cancel_event=cancel_event,
+        )
+    except JobCancelled:
+        raise
+    except PipelineError as exc:
+        # Открытая SonarQube не разбирает часть стеков (Swift, Dart, C/C++ и др.).
+        # Не прерываем проверку: Semgrep проверит проект сам.
+        log(f"⚠️  SonarQube не выполнил анализ: {exc}. Продолжаю с Semgrep")
+        return str(exc)
+    return None
+
+
+def _collect_sonar_or_empty(project_key, sonar_url, sonar_token, sonar_error, profile, common):
+    if sonar_error is None:
+        try:
+            payload = collect_sonar_data(project_key, sonar_url, sonar_token, **common)
+            return payload, None
+        except JobCancelled:
+            raise
+        except PipelineError as exc:
+            sonar_error = str(exc)
+            log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
+    payload = write_empty_sonar_data(
+        project_key,
+        sonar_url,
+        sonar_error or "данные недоступны",
+        profile=profile,
+        **common,
+    )
+    return payload, sonar_error
+
+
+def _merge_semgrep_after_run(project_key, profile, payload, semgrep_error, stage):
+    if semgrep_error:
+        log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
+        _remove_file(SEMGREP_DATA_PATH)
+        return payload, semgrep_error
+    stage(
+        "semgrep",
+        f"Тип проекта: {semgrep_profile_summary(profile)}. "
+        "Semgrep проверил безопасность кода",
+    )
+    try:
+        merged = merge_semgrep_into_sonar_data(project_key)
+        if merged is not None:
+            payload = merged
+    except PipelineError as exc:
+        semgrep_error = str(exc)
+        log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
+        _remove_file(SEMGREP_DATA_PATH)
+    return payload, semgrep_error
+
 
 def analyze_source(
     source,
@@ -1878,23 +2096,20 @@ def analyze_source(
     sonar_token,
     cancel_event=None,
     profile=None,
-    repo_url="",
-    branch=None,
-    token="",
-    sonar_timeout=DEFAULT_TIMEOUT,
-    semgrep_timeout=DEFAULT_TIMEOUT,
-    skip_scan=False,
     notify=None,
-    allow_dotnet_build=False,
+    options=None,
 ):
     """SonarQube и Semgrep за один проход: Semgrep идёт, пока SonarQube считает отчёт.
 
+    options — словарь необязательных параметров: repo_url, branch, token,
+    sonar_timeout, semgrep_timeout, skip_scan, allow_dotnet_build.
     allow_dotnet_build=True разрешает сборку .NET (dotnet build). Его ставит
     только API и только для пользователя с ролью «admin».
 
     Возвращает словарь: payload (общий отчёт), sonar_error, semgrep_error, profile.
     Ошибка одного инструмента не прерывает проверку — её берёт на себя другой.
     """
+    options = dict(options or {})
     source = Path(source)
     if profile is None:
         profile = detect_project_profile(source)
@@ -1910,113 +2125,59 @@ def analyze_source(
     )
 
     semgrep_state = {}
-
-    def semgrep_worker():
-        try:
-            run_semgrep(
-                source,
-                project_key=project_key,
-                timeout=semgrep_timeout,
-                cancel_event=cancel_event,
-                profile=profile,
-            )
-        except JobCancelled as exc:
-            semgrep_state["cancelled"] = exc
-        except PipelineError as exc:
-            semgrep_state["error"] = str(exc)
-        except Exception as exc:  # noqa: BLE001 — Semgrep не должен валить проверку
-            semgrep_state["error"] = f"{type(exc).__name__}: {exc}"
-
-    semgrep_thread = threading.Thread(target=semgrep_worker, daemon=True)
+    semgrep_thread = threading.Thread(
+        target=_semgrep_worker,
+        args=(
+            source,
+            project_key,
+            options.get("semgrep_timeout", DEFAULT_TIMEOUT),
+            cancel_event,
+            profile,
+            semgrep_state,
+        ),
+        daemon=True,
+    )
     semgrep_thread.start()
 
     sonar_error = None
-    if not skip_scan:
-        try:
-            task_id = run_sonar_scanner(
-                source,
-                project_key,
-                sonar_url,
-                sonar_token,
-                cancel_event=cancel_event,
-                profile=profile,
-                allow_dotnet_build=allow_dotnet_build,
-            )
-            stage("collecting", "Собираю метрики SonarQube")
-            wait_for_computation(
-                project_key,
-                sonar_url,
-                sonar_token,
-                sonar_timeout,
-                task_id,
-                cancel_event=cancel_event,
-            )
-        except JobCancelled:
-            raise
-        except PipelineError as exc:
-            # Открытая SonarQube не разбирает часть стеков (Swift, Dart, C/C++ и др.).
-            # Не прерываем проверку: Semgrep проверит проект сам.
-            sonar_error = str(exc)
-            log(f"⚠️  SonarQube не выполнил анализ: {sonar_error}. Продолжаю с Semgrep")
+    if not options.get("skip_scan", False):
+        sonar_error = _scan_with_sonar(
+            source,
+            project_key,
+            sonar_url,
+            sonar_token,
+            cancel_event,
+            profile,
+            options.get("allow_dotnet_build", False),
+            options.get("sonar_timeout", DEFAULT_TIMEOUT),
+            stage,
+        )
 
     common = {
         "source": source,
-        "repo_url": repo_url or "",
-        "branch": branch,
-        "token": token or "",
+        "repo_url": options.get("repo_url") or "",
+        "branch": options.get("branch"),
+        "token": options.get("token") or "",
     }
-    payload = None
-    if sonar_error is None:
-        try:
-            payload = collect_sonar_data(
-                project_key, sonar_url, sonar_token, **common
-            )
-        except JobCancelled:
-            raise
-        except PipelineError as exc:
-            sonar_error = str(exc)
-            log(f"⚠️  Не удалось собрать данные SonarQube: {sonar_error}. Продолжаю с Semgrep")
-    if payload is None:
-        payload = write_empty_sonar_data(
-            project_key,
-            sonar_url,
-            sonar_error or "данные недоступны",
-            profile=profile,
-            **common,
-        )
+    payload, sonar_error = _collect_sonar_or_empty(
+        project_key, sonar_url, sonar_token, sonar_error, profile, common
+    )
 
     semgrep_thread.join()
     if cancel_event is not None and cancel_event.is_set():
-        raise JobCancelled("Проверка отменена")
+        raise JobCancelled(CANCEL_MESSAGE)
     if "cancelled" in semgrep_state:
         raise semgrep_state["cancelled"]
 
-    semgrep_error = semgrep_state.get("error")
-    if semgrep_error:
-        log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
-        _remove_file(SEMGREP_DATA_PATH)
-    else:
-        stage(
-            "semgrep",
-            f"Тип проекта: {semgrep_profile_summary(profile)}. "
-            "Semgrep проверил безопасность кода",
-        )
-        try:
-            merged = merge_semgrep_into_sonar_data(project_key)
-            if merged is not None:
-                payload = merged
-        except PipelineError as exc:
-            semgrep_error = str(exc)
-            log(f"⚠️  Semgrep не выполнен: {semgrep_error}")
-            _remove_file(SEMGREP_DATA_PATH)
-
+    payload, semgrep_error = _merge_semgrep_after_run(
+        project_key, profile, payload, semgrep_state.get("error"), stage
+    )
     return {
         "payload": payload,
         "sonar_error": sonar_error,
         "semgrep_error": semgrep_error,
         "profile": profile,
     }
-
 
 def cleanup_stage_files():
     """Удаляет рабочие файлы этапов после сохранения отчёта в базу."""
@@ -2042,11 +2203,13 @@ def process_with_sonar(args, source):
         args.project_key,
         sonar_url,
         args.sonar_token,
-        repo_url=getattr(args, "repo", "") or "",
-        branch=getattr(args, "branch", None),
-        token=getattr(args, "git_token", "") or "",
-        sonar_timeout=args.scan_timeout,
-        skip_scan=args.skip_scan,
+        options={
+            "repo_url": getattr(args, "repo", "") or "",
+            "branch": getattr(args, "branch", None),
+            "token": getattr(args, "git_token", "") or "",
+            "sonar_timeout": args.scan_timeout,
+            "skip_scan": args.skip_scan,
+        },
     )
     return result["payload"]
 
@@ -2071,43 +2234,48 @@ def semgrep_config_path():
     return DEFAULT_SEMGREP_RULES_DIR
 
 
+def _as_text_list(value):
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return [str(value)] if value else []
+
+
+def _dict_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _semgrep_issue_type(category):
+    category_lower = str(category or "").lower()
+    if "correctness" in category_lower or "bug" in category_lower:
+        return "BUG"
+    if "maintain" in category_lower or "best-practice" in category_lower:
+        return "CODE_SMELL"
+    return "VULNERABILITY"
+
+
 def normalize_semgrep_finding(result):
     """Приводит одну находку Semgrep к единому виду для JSON-отчёта."""
     if not isinstance(result, dict):
         return None
-    extra = result.get("extra") if isinstance(result.get("extra"), dict) else {}
-    meta = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
-    start = result.get("start") if isinstance(result.get("start"), dict) else {}
-    end = result.get("end") if isinstance(result.get("end"), dict) else {}
-
-    def as_list(value):
-        if isinstance(value, list):
-            return [str(item) for item in value if item is not None]
-        return [str(value)] if value else []
+    extra = _dict_or_empty(result.get("extra"))
+    meta = _dict_or_empty(extra.get("metadata"))
+    start = _dict_or_empty(result.get("start"))
+    end = _dict_or_empty(result.get("end"))
 
     raw_severity = str(extra.get("severity") or "WARNING").upper()
     severity = SEMGREP_SEVERITY_MAP.get(raw_severity, "MAJOR")
     category = str(meta.get("category") or "security")
-    category_lower = category.lower()
-    if "correctness" in category_lower or "bug" in category_lower:
-        issue_type = "BUG"
-    elif "maintain" in category_lower or "best-practice" in category_lower:
-        issue_type = "CODE_SMELL"
-    else:
-        issue_type = "VULNERABILITY"
-
     rule = str(result.get("check_id") or "semgrep")
     file_path = str(result.get("path") or "").replace("\\", "/")
     line = start.get("line")
     column = start.get("col")
-    fingerprint = result.get("fingerprint") or extra.get("fingerprint")
     return {
         "id": f"{rule}:{file_path}:{line}:{column}",
         "check_id": rule,
         "rule": rule,
         "message": str(extra.get("message") or "").strip(),
         "category": category,
-        "type": issue_type,
+        "type": _semgrep_issue_type(category),
         "semgrep_severity": raw_severity,
         "severity": severity,
         "file": file_path,
@@ -2115,16 +2283,15 @@ def normalize_semgrep_finding(result):
         "end_line": end.get("line"),
         "column": column,
         "end_column": end.get("col"),
-        "cwe": as_list(meta.get("cwe")),
-        "owasp": as_list(meta.get("owasp")),
+        "cwe": _as_text_list(meta.get("cwe")),
+        "owasp": _as_text_list(meta.get("owasp")),
         "confidence": meta.get("confidence"),
         "impact": meta.get("impact"),
         "likelihood": meta.get("likelihood"),
-        "references": as_list(meta.get("references")),
+        "references": _as_text_list(meta.get("references")),
         "fix": extra.get("fix") if isinstance(extra.get("fix"), str) else None,
-        "fingerprint": fingerprint,
+        "fingerprint": result.get("fingerprint") or extra.get("fingerprint"),
     }
-
 
 def _semgrep_issue_key(issue):
     severity = str((issue or {}).get("severity") or "").upper()
@@ -2139,6 +2306,134 @@ def _semgrep_issue_key(issue):
 def sorted_issues(data):
     """Issues SonarQube и Semgrep в одном списке: сначала самые серьёзные."""
     return sorted(list((data or {}).get("issues") or []), key=_semgrep_issue_key)
+
+
+def _semgrep_local_command(semgrep, config):
+    return [
+        semgrep,
+        "scan",
+        "--json",
+        "--config",
+        config,
+        "--metrics",
+        "off",
+        "--disable-version-check",
+        "--timeout",
+        "30",
+    ]
+
+
+def _semgrep_docker_command(docker, source, local_config, config):
+    mount_path = str(source).replace("\\", "/")
+    container_config = config
+    command = [
+        docker,
+        "run",
+        "--rm",
+        "--entrypoint",
+        "semgrep",
+        "-v",
+        f"{mount_path}:/src:ro",
+        "-w",
+        "/src",
+    ]
+    if local_config.exists():
+        local_config = local_config.resolve()
+        mount_config = str(local_config).replace("\\", "/")
+        if local_config.is_file():
+            command += ["-v", f"{mount_config}:/semgrep-config.yml:ro"]
+            container_config = "/semgrep-config.yml"
+        else:
+            command += ["-v", f"{mount_config}:/semgrep-rules:ro"]
+            container_config = "/semgrep-rules"
+    command += [
+        "techdebtmanager-pipeline:latest",
+        "scan",
+        "--json",
+        "--config",
+        container_config,
+        "--metrics",
+        "off",
+        "--disable-version-check",
+        "--timeout",
+        "30",
+    ]
+    return command
+
+
+def _semgrep_run_command(command, run_cwd, cancel_event, timeout):
+    try:
+        return run_process(
+            command,
+            cancel_event=cancel_event,
+            cwd=run_cwd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except JobCancelled:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError(f"Semgrep не завершился за {timeout} с") from exc
+    except OSError as exc:
+        raise PipelineError(f"Не удалось запустить Semgrep: {exc}") from exc
+
+
+def _semgrep_raw_report(result):
+    if result.stdout and result.stdout.strip():
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _semgrep_error_text(result):
+    details = (result.stderr or result.stdout or "").strip().splitlines()
+    tail = " | ".join(line.strip() for line in details[-3:] if line.strip())
+    return f"Semgrep завершился с ошибкой (код {result.returncode}): {tail or 'нет вывода'}"
+
+
+def _semgrep_run_summary(findings, raw):
+    by_severity = {level: 0 for level in ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")}
+    by_semgrep_severity = {level: 0 for level in ("ERROR", "WARNING", "INFO")}
+    for finding in findings:
+        by_severity[finding["severity"]] = by_severity.get(finding["severity"], 0) + 1
+        raw_level = finding["semgrep_severity"]
+        by_semgrep_severity[raw_level] = by_semgrep_severity.get(raw_level, 0) + 1
+    errors = [
+        {
+            "type": error.get("type"),
+            "message": error.get("message") or error.get("code"),
+            "path": error.get("path"),
+        }
+        for error in raw.get("errors") or []
+        if isinstance(error, dict)
+    ]
+    return by_severity, by_semgrep_severity, errors
+
+
+def _semgrep_command_for(source, config):
+    """Команда Semgrep: локальный бинарник или контейнер с правилами из образа."""
+    config = str(config or semgrep_config_path())
+    semgrep = shutil.which("semgrep")
+    local_config = Path(config).expanduser()
+    config_is_path = (
+        local_config.is_absolute() or config.startswith((".", "~")) or "\\" in config
+    )
+    # Локальный semgrep используем, только если его правила доступны на хосте;
+    # иначе запускаем semgrep из образа, где правила уже лежат в /opt/semgrep-rules.
+    if semgrep and (not config_is_path or local_config.exists()):
+        return _semgrep_local_command(semgrep, config), config
+    docker = shutil.which("docker")
+    if not docker:
+        raise PipelineError(
+            "Не найден semgrep. Запустите анализ в контейнере: docker compose run --rm pipeline semgrep"
+        )
+    return _semgrep_docker_command(docker, source, local_config, config), config
 
 
 def run_semgrep(
@@ -2163,105 +2458,15 @@ def run_semgrep(
         profile = detect_project_profile(source)
     log(f"🧩 Тип проекта: {semgrep_profile_summary(profile)}")
 
-    config = str(config or semgrep_config_path())
-    semgrep = shutil.which("semgrep")
-    local_config = Path(config).expanduser()
-    config_is_path = local_config.is_absolute() or config.startswith((".", "~")) or "\\" in config
-    run_cwd = str(source)
-    command = []
-
-    # Локальный semgrep используем, только если его правила доступны на хосте;
-    # иначе запускаем semgrep из образа, где правила уже лежат в /opt/semgrep-rules.
-    if semgrep and (not config_is_path or local_config.exists()):
-        command = [
-            semgrep,
-            "scan",
-            "--json",
-            "--config",
-            config,
-            "--metrics",
-            "off",
-            "--disable-version-check",
-            "--timeout",
-            "30",
-        ]
-    else:
-        docker = shutil.which("docker")
-        if not docker:
-            raise PipelineError(
-                "Не найден semgrep. Запустите анализ в контейнере: docker compose run --rm pipeline semgrep"
-            )
-        mount_path = str(source).replace("\\", "/")
-        container_config = config
-        command = [
-            docker,
-            "run",
-            "--rm",
-            "--entrypoint",
-            "semgrep",
-            "-v",
-            f"{mount_path}:/src:ro",
-            "-w",
-            "/src",
-        ]
-        if local_config.exists():
-            local_config = local_config.resolve()
-            mount_config = str(local_config).replace("\\", "/")
-            if local_config.is_file():
-                command += ["-v", f"{mount_config}:/semgrep-config.yml:ro"]
-                container_config = "/semgrep-config.yml"
-            else:
-                command += ["-v", f"{mount_config}:/semgrep-rules:ro"]
-                container_config = "/semgrep-rules"
-        command += [
-            "techdebtmanager-pipeline:latest",
-            "scan",
-            "--json",
-            "--config",
-            container_config,
-            "--metrics",
-            "off",
-            "--disable-version-check",
-            "--timeout",
-            "30",
-        ]
-
+    command, config = _semgrep_command_for(source, config)
     for pattern in SEMGREP_EXCLUDES:
         command += ["--exclude", pattern]
 
     log(f"🛡️  Запуск Semgrep (правила: {config})...")
-    try:
-        result = run_process(
-            command,
-            cancel_event=cancel_event,
-            cwd=run_cwd,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except JobCancelled:
-        raise
-    except subprocess.TimeoutExpired as exc:
-        raise PipelineError(f"Semgrep не завершился за {timeout} с") from exc
-    except OSError as exc:
-        raise PipelineError(f"Не удалось запустить Semgrep: {exc}") from exc
-
-    raw = None
-    if result.stdout and result.stdout.strip():
-        try:
-            raw = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            raw = None
-
+    result = _semgrep_run_command(command, str(source), cancel_event, timeout)
+    raw = _semgrep_raw_report(result)
     if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
-        details = (result.stderr or result.stdout or "").strip().splitlines()
-        tail = " | ".join(line.strip() for line in details[-3:] if line.strip())
-        raise PipelineError(
-            f"Semgrep завершился с ошибкой (код {result.returncode}): {tail or 'нет вывода'}"
-        )
+        raise PipelineError(_semgrep_error_text(result))
 
     findings = []
     for item in raw.get("results") or []:
@@ -2278,30 +2483,13 @@ def run_semgrep(
     localize_semgrep_findings(findings)
     _check_cancel(cancel_event)
 
-    by_severity = {level: 0 for level in ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")}
-    by_semgrep_severity = {level: 0 for level in ("ERROR", "WARNING", "INFO")}
-    for finding in findings:
-        by_severity[finding["severity"]] = by_severity.get(finding["severity"], 0) + 1
-        raw_level = finding["semgrep_severity"]
-        by_semgrep_severity[raw_level] = by_semgrep_severity.get(raw_level, 0) + 1
-
-    errors = []
-    for error in raw.get("errors") or []:
-        if isinstance(error, dict):
-            errors.append(
-                {
-                    "type": error.get("type"),
-                    "message": error.get("message") or error.get("code"),
-                    "path": error.get("path"),
-                }
-            )
-
-    paths = raw.get("paths") if isinstance(raw.get("paths"), dict) else {}
+    by_severity, by_semgrep_severity, errors = _semgrep_run_summary(findings, raw)
+    paths = _dict_or_empty(raw.get("paths"))
     scanned = paths.get("scanned") if isinstance(paths.get("scanned"), list) else []
     payload = {
         "tool": "semgrep",
         "version": raw.get("version"),
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated_at": time.strftime(TIMESTAMP_FORMAT),
         "project_key": project_key,
         "config": config,
         "summary": {
@@ -2327,6 +2515,28 @@ def run_semgrep(
     log(f"💾 Данные Semgrep сохранены: {output_path}")
     return payload
 
+def _semgrep_issue(project_key, finding):
+    file_path = finding.get("file") or "?"
+    identifier = finding.get("fingerprint") or (
+        f"{finding.get('rule')}:{file_path}:{finding.get('line')}:{finding.get('column')}"
+    )
+    return {
+        "key": f"semgrep:{identifier}",
+        "rule": finding.get("rule") or "semgrep",
+        "severity": finding.get("severity") or "MAJOR",
+        "type": finding.get("type") or "VULNERABILITY",
+        "component": f"{project_key}:{file_path}",
+        "project": project_key,
+        "line": finding.get("line"),
+        "message": finding.get("message") or "Находка Semgrep",
+        "effort": "",
+        "source": "semgrep",
+        "semgrep_severity": finding.get("semgrep_severity"),
+        "cwe": finding.get("cwe") or [],
+        "owasp": finding.get("owasp") or [],
+        "category": finding.get("category"),
+    }
+
 
 def merge_semgrep_into_sonar_data(project_key, sonar_path=SONAR_DATA_PATH, semgrep_path=SEMGREP_DATA_PATH):
     """Добавляет находки Semgrep в общий список проблем для GigaChat и дашборда."""
@@ -2347,32 +2557,11 @@ def merge_semgrep_into_sonar_data(project_key, sonar_path=SONAR_DATA_PATH, semgr
         for issue in (payload.get("issues") or [])
         if not (isinstance(issue, dict) and issue.get("source") == "semgrep")
     ]
-    semgrep_issues = []
-    for finding in report.get("findings") or []:
-        if not isinstance(finding, dict):
-            continue
-        file_path = finding.get("file") or "?"
-        identifier = finding.get("fingerprint") or (
-            f"{finding.get('rule')}:{file_path}:{finding.get('line')}:{finding.get('column')}"
-        )
-        semgrep_issues.append(
-            {
-                "key": f"semgrep:{identifier}",
-                "rule": finding.get("rule") or "semgrep",
-                "severity": finding.get("severity") or "MAJOR",
-                "type": finding.get("type") or "VULNERABILITY",
-                "component": f"{project_key}:{file_path}",
-                "project": project_key,
-                "line": finding.get("line"),
-                "message": finding.get("message") or "Находка Semgrep",
-                "effort": "",
-                "source": "semgrep",
-                "semgrep_severity": finding.get("semgrep_severity"),
-                "cwe": finding.get("cwe") or [],
-                "owasp": finding.get("owasp") or [],
-                "category": finding.get("category"),
-            }
-        )
+    semgrep_issues = [
+        _semgrep_issue(project_key, finding)
+        for finding in report.get("findings") or []
+        if isinstance(finding, dict)
+    ]
 
     payload["issues"] = sorted(base_issues + semgrep_issues, key=_semgrep_issue_key)
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
@@ -2386,7 +2575,6 @@ def merge_semgrep_into_sonar_data(project_key, sonar_path=SONAR_DATA_PATH, semgr
     sonar_path.write_text(json.dumps(payload, indent=4, ensure_ascii=False), encoding="utf-8")
     log(f"🔗 Находки Semgrep добавлены в общий отчёт: +{len(semgrep_issues)}")
     return payload
-
 
 # ---------------------------------------------------------------------------
 # 3. GigaChat: объяснение и ранжирование проблем
@@ -2404,6 +2592,48 @@ def load_sonar_data(path=SONAR_DATA_PATH):
         raise PipelineError(f"Не удалось прочитать {path}: {exc}") from exc
 
 
+def _priority_by_key(prioritization):
+    priority_by_key = {}
+    for item in prioritization or []:
+        if not isinstance(item, dict):
+            continue
+        key = (str(item.get("file") or ""), item.get("line"))
+        priority_by_key.setdefault(key, item)
+    return priority_by_key
+
+
+def _issue_component(issue):
+    return str(issue.get("component", "?")).split(":")[-1]
+
+
+def _sorted_by_priority(issues, priority_by_key):
+    if not priority_by_key:
+        return issues
+
+    def priority_order(issue):
+        item = priority_by_key.get((_issue_component(issue), issue.get("line")))
+        return item.get("rank") if item and item.get("rank") else 10**6
+
+    return sorted(issues, key=priority_order)
+
+
+def _prompt_issue_line(issue, priority):
+    source = issue.get("source")
+    source_note = f", источник: {source}" if source else ""
+    priority_note = ""
+    if priority:
+        priority_note = (
+            f", приоритет ML: {priority.get('level', '—')} "
+            f"{priority.get('score', '—')}/100"
+        )
+    return (
+        f"- [{issue.get('severity', 'UNKNOWN')}] {issue.get('type', 'ISSUE')} "
+        f"в {_issue_component(issue)}:{issue.get('line', '?')}: {issue.get('message', 'Без описания')} "
+        f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort') or UNKNOWN_TEXT}"
+        f"{priority_note}{source_note})"
+    )
+
+
 def build_analysis_prompt(data, prioritization=None):
     """Формирует промпт, ответ на который разбирает дашборд."""
     metrics = {metric.get("key"): metric.get("value") for metric in data.get("metrics", [])}
@@ -2412,39 +2642,14 @@ def build_analysis_prompt(data, prioritization=None):
         value = metrics.get(key)
         return fallback if value in (None, "") else value
 
-    issues = sorted_issues(data)
-    priority_by_key = {}
-    for item in prioritization or []:
-        if not isinstance(item, dict):
-            continue
-        key = (str(item.get("file") or ""), item.get("line"))
-        priority_by_key.setdefault(key, item)
-    if priority_by_key:
-        def priority_order(issue):
-            component = str(issue.get("component", "?")).split(":")[-1]
-            item = priority_by_key.get((component, issue.get("line")))
-            return item.get("rank") if item and item.get("rank") else 10**6
-
-        issues = sorted(issues, key=priority_order)
-    semgrep_summary = data.get("semgrep") if isinstance(data.get("semgrep"), dict) else {}
-    lines = []
-    for issue in issues[:MAX_ISSUES]:
-        component = str(issue.get("component", "?")).split(":")[-1]
-        source = issue.get("source")
-        source_note = f", источник: {source}" if source else ""
-        priority = priority_by_key.get((component, issue.get("line")))
-        priority_note = ""
-        if priority:
-            priority_note = (
-                f", приоритет ML: {priority.get('level', '—')} "
-                f"{priority.get('score', '—')}/100"
-            )
-        lines.append(
-            f"- [{issue.get('severity', 'UNKNOWN')}] {issue.get('type', 'ISSUE')} "
-            f"в {component}:{issue.get('line', '?')}: {issue.get('message', 'Без описания')} "
-            f"(правило: {issue.get('rule', '?')}, трудозатраты: {issue.get('effort') or 'неизвестно'}{priority_note}{source_note})"
+    priority_by_key = _priority_by_key(prioritization)
+    issues = _sorted_by_priority(sorted_issues(data), priority_by_key)
+    lines = [
+        _prompt_issue_line(
+            issue, priority_by_key.get((_issue_component(issue), issue.get("line")))
         )
-
+        for issue in issues[:MAX_ISSUES]
+    ]
     if not lines:
         raise PipelineError("В данных SonarQube и Semgrep нет проблем — объяснять нечего.")
 
@@ -2453,6 +2658,7 @@ def build_analysis_prompt(data, prioritization=None):
         truncated = f"\n(показаны первые {MAX_ISSUES} из {len(issues)} проблем)"
 
     project_key = data.get("project_key", DEFAULT_PROJECT_KEY)
+    semgrep_summary = data.get("semgrep") if isinstance(data.get("semgrep"), dict) else {}
     semgrep_count = semgrep_summary.get("total")
     semgrep_line = f"\n- находок Semgrep: {semgrep_count}" if semgrep_count is not None else ""
 
@@ -2490,8 +2696,6 @@ def build_analysis_prompt(data, prioritization=None):
 - **Для <ТИП> в <файл>:<строка>:** ...
 
 Значения ТИП, файл и строку бери ровно такими, как в списке проблем."""
-
-
 _gigachat_lock = threading.Lock()
 
 
@@ -2751,6 +2955,47 @@ def _translate_chunk_via_gigachat(texts, credentials, model, timeout=45):
 _translate_lock = threading.Lock()
 
 
+def _unique_texts(texts):
+    unique = []
+    for raw in texts or []:
+        text = str(raw or "").strip()
+        if text and text not in unique:
+            unique.append(text)
+    return unique
+
+
+def _lookup_translation(text, cache):
+    """Возвращает (перевод или None, нужно ли записать его в кэш)."""
+    if has_russian(text):
+        return text, False
+    if text in cache and has_russian(cache[text]):
+        return cache[text], False
+    known = localize_known_text(text)
+    if known:
+        return known, True
+    return None, False
+
+
+def _translate_pending(pending, credentials, model):
+    translated_map = {}
+    if not (pending and credentials):
+        return translated_map
+    chunk_size = 20
+    for start in range(0, len(pending), chunk_size):
+        chunk = pending[start : start + chunk_size]
+        try:
+            translated = _translate_chunk_via_gigachat(chunk, credentials, model)
+        except Exception as exc:  # перевод не должен останавливать анализ
+            log(f"⚠️  Не удалось перевести тексты через GigaChat: {exc}")
+            translated = None
+        if not translated:
+            continue
+        for source, value in zip(chunk, translated):
+            if has_russian(value):
+                translated_map[source] = value
+    return translated_map
+
+
 def translate_texts_to_russian(texts, credentials=None, model=None):
     """Переводит тексты анализа на русский. Ошибки перевода не валят пайплайн.
 
@@ -2763,47 +3008,26 @@ def translate_texts_to_russian(texts, credentials=None, model=None):
         else read_setting("GIGACHAT_CREDENTIALS")
     )
     model = model or read_setting("GIGACHAT_MODEL", DEFAULT_GIGACHAT_MODEL)
-    unique = []
-    for raw in texts or []:
-        text = str(raw or "").strip()
-        if text and text not in unique:
-            unique.append(text)
+    unique = _unique_texts(texts)
 
     cache = _load_translation_cache()
     result = {}
     pending = []
     cache_changed = False
     for text in unique:
-        if has_russian(text):
-            result[text] = text
+        translated, should_cache = _lookup_translation(text, cache)
+        if translated is None:
+            pending.append(text)
             continue
-        if text in cache and has_russian(cache[text]):
-            result[text] = cache[text]
-            continue
-        known = localize_known_text(text)
-        if known:
-            result[text] = known
-            cache[text] = known
+        result[text] = translated
+        if should_cache:
+            cache[text] = translated
             cache_changed = True
-            continue
-        pending.append(text)
 
-    if pending and credentials:
-        chunk_size = 20
-        for start in range(0, len(pending), chunk_size):
-            chunk = pending[start : start + chunk_size]
-            try:
-                translated = _translate_chunk_via_gigachat(chunk, credentials, model)
-            except Exception as exc:  # перевод не должен останавливать анализ
-                log(f"⚠️  Не удалось перевести тексты через GigaChat: {exc}")
-                translated = None
-            if not translated:
-                continue
-            for source, value in zip(chunk, translated):
-                if has_russian(value):
-                    result[source] = value
-                    cache[source] = value
-                    cache_changed = True
+    for source, value in _translate_pending(pending, credentials, model).items():
+        result[source] = value
+        cache[source] = value
+        cache_changed = True
 
     if cache_changed:
         with _translate_lock:
@@ -2815,45 +3039,53 @@ def translate_texts_to_russian(texts, credentials=None, model=None):
         result.setdefault(text, text)
     return result
 
-
-def localize_semgrep_findings(findings, credentials=None, model=None):
-    """Переводит сообщения, CWE и OWASP в находках Semgrep."""
-    findings = [item for item in (findings or []) if isinstance(item, dict)]
+def _finding_texts(findings):
     texts = []
     for finding in findings:
         texts.append(finding.get("message"))
         texts.extend(finding.get("cwe") or [])
         texts.extend(finding.get("owasp") or [])
-    mapping = translate_texts_to_russian(texts, credentials, model)
+    return texts
 
+
+def _localize_finding_message(finding, mapping):
+    original = str(finding.get("message") or "").strip()
+    translated = mapping.get(original) or localize_known_text(original)
+    if not translated or not has_russian(translated):
+        translated = fallback_semgrep_rule_message(finding.get("rule"), original)
+    if translated and has_russian(translated) and translated != original:
+        finding.setdefault("message_original", original)
+        finding["message"] = translated
+
+
+def _localize_finding_list(finding, field, mapping):
+    values = finding.get(field)
+    if not isinstance(values, list):
+        return
+    localized = []
+    changed = False
+    for item in values:
+        source = str(item)
+        translated = mapping.get(source) or localize_known_text(source)
+        if translated and has_russian(translated) and translated != source:
+            changed = True
+            localized.append(translated)
+        else:
+            localized.append(source)
+    if changed:
+        finding.setdefault(f"{field}_original", list(values))
+        finding[field] = localized
+
+
+def localize_semgrep_findings(findings, credentials=None, model=None):
+    """Переводит сообщения, CWE и OWASP в находках Semgrep."""
+    findings = [item for item in (findings or []) if isinstance(item, dict)]
+    mapping = translate_texts_to_russian(_finding_texts(findings), credentials, model)
     for finding in findings:
-        original = str(finding.get("message") or "").strip()
-        translated = mapping.get(original) or localize_known_text(original)
-        if not translated or not has_russian(translated):
-            translated = fallback_semgrep_rule_message(finding.get("rule"), original)
-        if translated and has_russian(translated) and translated != original:
-            finding.setdefault("message_original", original)
-            finding["message"] = translated
-
-        for field in ("cwe", "owasp"):
-            values = finding.get(field)
-            if not isinstance(values, list):
-                continue
-            localized = []
-            changed = False
-            for item in values:
-                source = str(item)
-                translated = mapping.get(source) or localize_known_text(source)
-                if translated and has_russian(translated) and translated != source:
-                    changed = True
-                    localized.append(translated)
-                else:
-                    localized.append(source)
-            if changed:
-                finding.setdefault(f"{field}_original", list(values))
-                finding[field] = localized
+        _localize_finding_message(finding, mapping)
+        _localize_finding_list(finding, "cwe", mapping)
+        _localize_finding_list(finding, "owasp", mapping)
     return findings
-
 
 def localize_semgrep_payload(payload, credentials=None, model=None):
     if isinstance(payload, dict):
@@ -2965,7 +3197,7 @@ def issue_rows(data):
                 "severity": str(issue.get("severity", "UNKNOWN")),
                 "message": issue.get("message", "Без описания"),
                 "rule": issue.get("rule", "?"),
-                "effort": issue.get("effort") or "неизвестно",
+                "effort": issue.get("effort") or UNKNOWN_TEXT,
                 "source": issue.get("source") or "sonarqube",
             }
         )
@@ -3169,47 +3401,60 @@ def fallback_prioritization(data):
     return rows
 
 
-def normalize_prioritization(payload, data):
-    """Приводит ответ GigaChat к единому списку проблем с оценками."""
-    source_rows = {row["n"]: row for row in issue_rows(data)}
-    raw_items = (payload or {}).get("prioritization")
-    items = []
-    if isinstance(raw_items, list):
-        for raw in raw_items:
-            if not isinstance(raw, dict):
-                continue
-            try:
-                number = int(raw.get("n"))
-            except (TypeError, ValueError):
-                number = None
-            origin = source_rows.get(number) or {}
-            risk = clamp_int(raw.get("technical_risk"))
-            business = clamp_int(raw.get("business_criticality"))
-            score = risk * business
-            items.append(
-                {
-                    "type": str(raw.get("type") or origin.get("type") or "ISSUE"),
-                    "file": str(raw.get("file") or origin.get("file") or ""),
-                    "line": raw.get("line") if raw.get("line") is not None else origin.get("line"),
-                    "title": str(raw.get("title") or f"{origin.get('type', 'Проблема')} в {origin.get('file', '')}:{origin.get('line') or '?'}"),
-                    "severity": origin.get("severity", "UNKNOWN"),
-                    "message": origin.get("message", ""),
-                    "effort": origin.get("effort", "неизвестно"),
-                    "technical_risk": risk,
-                    "business_criticality": business,
-                    "score": score,
-                    "level": normalize_level(raw.get("level"), score),
-                    "reason": str(raw.get("reason") or ""),
-                    "source": origin.get("source") or "sonarqube",
-                }
-            )
-    if not items:
-        return fallback_prioritization(data)
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _priority_item(raw, source_rows):
+    origin = source_rows.get(_int_or_none(raw.get("n"))) or {}
+    risk = clamp_int(raw.get("technical_risk"))
+    business = clamp_int(raw.get("business_criticality"))
+    score = risk * business
+    item_type = origin.get("type") or raw.get("type") or "ISSUE"
+    file_name = origin.get("file") or raw.get("file") or ""
+    line = raw.get("line") if raw.get("line") is not None else origin.get("line")
+    title = raw.get("title") or (
+        f"{origin.get('type', 'Проблема')} в {origin.get('file', '')}:{origin.get('line') or '?'}"
+    )
+    return {
+        "type": item_type,
+        "file": file_name,
+        "line": line,
+        "title": str(title),
+        "severity": origin.get("severity", "UNKNOWN"),
+        "message": origin.get("message", ""),
+        "effort": origin.get("effort", UNKNOWN_TEXT),
+        "technical_risk": risk,
+        "business_criticality": business,
+        "score": score,
+        "level": normalize_level(raw.get("level"), score),
+        "reason": str(raw.get("reason") or ""),
+        "source": origin.get("source") or "sonarqube",
+    }
+
+
+def _rank_items(items):
     items.sort(key=lambda item: item["score"], reverse=True)
     for index, item in enumerate(items, start=1):
         item["rank"] = index
     return items
 
+
+def normalize_prioritization(payload, data):
+    """Приводит ответ GigaChat к единому списку проблем с оценками."""
+    source_rows = {row["n"]: row for row in issue_rows(data)}
+    raw_items = (payload or {}).get("prioritization")
+    items = [
+        _priority_item(raw, source_rows)
+        for raw in (raw_items if isinstance(raw_items, list) else [])
+        if isinstance(raw, dict)
+    ]
+    if not items:
+        return fallback_prioritization(data)
+    return _rank_items(items)
 
 def fallback_roadmap(prioritization):
     """План по умолчанию: разбивает приоритетные проблемы на три фазы."""
@@ -3239,7 +3484,7 @@ def fallback_roadmap(prioritization):
                         "file": item.get("file", ""),
                         "line": item.get("line"),
                         "priority": item.get("level", "medium"),
-                        "effort": item.get("effort") or "неизвестно",
+                        "effort": item.get("effort") or UNKNOWN_TEXT,
                         "effect": item.get("reason") or "Снижение технического риска",
                     }
                     for item in items
@@ -3249,6 +3494,39 @@ def fallback_roadmap(prioritization):
     return {
         "summary": "План составлен по оценке риск × бизнес-критичность.",
         "phases": phases,
+    }
+
+
+def _roadmap_item(item):
+    if not isinstance(item, dict):
+        return None
+    action = str(item.get("action") or item.get("title") or "").strip()
+    if not action:
+        return None
+    return {
+        "action": action,
+        "file": str(item.get("file") or ""),
+        "line": item.get("line"),
+        "priority": normalize_level(item.get("priority"), 50),
+        "effort": str(item.get("effort") or UNKNOWN_TEXT),
+        "effect": str(item.get("effect") or ""),
+    }
+
+
+def _roadmap_phase(phase, index):
+    items = []
+    for item in phase.get("items") or []:
+        built = _roadmap_item(item)
+        if built is not None:
+            items.append(built)
+    name = str(phase.get("name") or "").strip()
+    if not name and not items:
+        return None
+    return {
+        "name": name or f"Фаза {index}",
+        "period": str(phase.get("period") or ""),
+        "goal": str(phase.get("goal") or ""),
+        "items": items,
     }
 
 
@@ -3262,42 +3540,16 @@ def normalize_roadmap(payload, prioritization):
     for phase in raw.get("phases") or []:
         if not isinstance(phase, dict):
             continue
-        items = []
-        for item in phase.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            action = str(item.get("action") or item.get("title") or "").strip()
-            if not action:
-                continue
-            items.append(
-                {
-                    "action": action,
-                    "file": str(item.get("file") or ""),
-                    "line": item.get("line"),
-                    "priority": normalize_level(item.get("priority"), 50),
-                    "effort": str(item.get("effort") or "неизвестно"),
-                    "effect": str(item.get("effect") or ""),
-                }
-            )
-        name = str(phase.get("name") or "").strip()
-        if not name and not items:
-            continue
-        phases.append(
-            {
-                "name": name or f"Фаза {len(phases) + 1}",
-                "period": str(phase.get("period") or ""),
-                "goal": str(phase.get("goal") or ""),
-                "items": items,
-            }
-        )
+        built = _roadmap_phase(phase, len(phases) + 1)
+        if built is not None:
+            phases.append(built)
     if not phases:
         return fallback_roadmap(prioritization)
     return {"summary": str(raw.get("summary") or ""), "phases": phases}
 
-
 def persist_roadmap(prioritization, roadmap, model="", source="gigachat", output_path=ROADMAP_PATH, ml_info=None):
     payload = {
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated_at": time.strftime(TIMESTAMP_FORMAT),
         "model": model,
         "source": source,
         "prioritization": prioritization,
@@ -3351,6 +3603,46 @@ def merge_ml_prioritization(ml_items, gigachat_items, issue_list):
     return merged
 
 
+def _gigachat_prioritization(data, credentials, model, cancel_event, ml_items):
+    """Возвращает (разобранный JSON или None, источник приоритетов)."""
+    prompt = build_prioritization_prompt(data)
+    fallback_source = "ml" if ml_items else "rules"
+    fallback_note = (
+        "приоритеты считает ML-модель, roadmap по правилам"
+        if ml_items
+        else "приоритеты и roadmap считаются по правилам"
+    )
+    try:
+        log(f"🧭 GigaChat объясняет приоритеты и строит roadmap ({model})...")
+        answer = ask_gigachat(prompt, credentials, model, cancel_event=cancel_event)
+        parsed = extract_json_object(answer)
+        if parsed is None:
+            log(f"⚠️  GigaChat вернул не JSON — {fallback_note}")
+            return None, fallback_source
+        return parsed, "gigachat"
+    except JobCancelled:
+        raise
+    except PipelineError as exc:
+        log(f"⚠️  {exc} — {fallback_note}")
+        return None, fallback_source
+
+
+def _combined_prioritization(parsed, data, ml_items, issue_list):
+    if not ml_items:
+        prioritization = normalize_prioritization(parsed, data)
+        return prioritization, normalize_roadmap(parsed, prioritization)
+    gigachat_items = None
+    raw_items = (parsed or {}).get("prioritization")
+    if isinstance(raw_items, list) and raw_items:
+        gigachat_items = normalize_prioritization(parsed, data)
+    prioritization = merge_ml_prioritization(ml_items, gigachat_items, issue_list)
+    if parsed is not None:
+        roadmap = normalize_roadmap(parsed, prioritization)
+    else:
+        roadmap = fallback_roadmap(prioritization)
+    return prioritization, roadmap
+
+
 def prioritize_and_build_roadmap(
     sonar_data_path=SONAR_DATA_PATH,
     output_path=ROADMAP_PATH,
@@ -3363,7 +3655,13 @@ def prioritize_and_build_roadmap(
     _check_cancel(cancel_event)
     data = load_sonar_data(sonar_data_path)
     if not (data.get("issues") or []):
-        return persist_roadmap([], {"summary": "Проблем не найдено.", "phases": []}, model, "empty", output_path)
+        return persist_roadmap(
+            [],
+            {"summary": "Проблем не найдено.", "phases": []},
+            model,
+            "empty",
+            output_path,
+        )
 
     issue_list = issue_rows(data)
     ml_model = priority_ml.load_model(model_path or PRIORITY_MODEL_PATH)
@@ -3375,59 +3673,30 @@ def prioritize_and_build_roadmap(
             f"(расхождение с экспертом на проверке: {ml_info.get('disagreement_percent')}%)"
         )
 
-    source = "gigachat"
     parsed = None
-    if not credentials:
-        if ml_items:
-            log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты считает ML-модель, roadmap по правилам")
-            source = "ml"
-        else:
-            log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты и roadmap считаются по правилам")
-            source = "rules"
+    if credentials:
+        parsed, source = _gigachat_prioritization(
+            data, credentials, model, cancel_event, ml_items
+        )
+    elif ml_items:
+        log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты считает ML-модель, roadmap по правилам")
+        source = "ml"
     else:
-        prompt = build_prioritization_prompt(data)
-        try:
-            log(f"🧭 GigaChat объясняет приоритеты и строит roadmap ({model})...")
-            answer = ask_gigachat(prompt, credentials, model, cancel_event=cancel_event)
-            parsed = extract_json_object(answer)
-            if parsed is None:
-                if ml_items:
-                    log("⚠️  GigaChat вернул не JSON — приоритеты считает ML-модель, roadmap по правилам")
-                    source = "ml"
-                else:
-                    log("⚠️  GigaChat вернул не JSON — приоритеты и roadmap считаются по правилам")
-                    source = "rules"
-        except JobCancelled:
-            raise
-        except PipelineError as exc:
-            if ml_items:
-                log(f"⚠️  {exc} — приоритеты считает ML-модель, roadmap по правилам")
-                source = "ml"
-            else:
-                log(f"⚠️  {exc} — приоритеты и roadmap считаются по правилам")
-                source = "rules"
+        log("⚠️  Нет GIGACHAT_CREDENTIALS — приоритеты и roadmap считаются по правилам")
+        source = "rules"
 
     _check_cancel(cancel_event)
-    if ml_items:
-        gigachat_items = None
-        if parsed is not None and isinstance(parsed.get("prioritization"), list) and parsed.get("prioritization"):
-            gigachat_items = normalize_prioritization(parsed, data)
-        prioritization = merge_ml_prioritization(ml_items, gigachat_items, issue_list)
-        if parsed is not None:
-            source = "ml+gigachat"
-            roadmap = normalize_roadmap(parsed, prioritization)
-        else:
-            roadmap = fallback_roadmap(prioritization)
-    else:
-        prioritization = normalize_prioritization(parsed, data)
-        roadmap = normalize_roadmap(parsed, prioritization)
-    payload = persist_roadmap(prioritization, roadmap, model, source, output_path, ml_info=ml_info)
+    prioritization, roadmap = _combined_prioritization(parsed, data, ml_items, issue_list)
+    if ml_items and parsed is not None:
+        source = "ml+gigachat"
+    payload = persist_roadmap(
+        prioritization, roadmap, model, source, output_path, ml_info=ml_info
+    )
     log(
         f"✅ Приоритизация и roadmap сохранены: {output_path} "
         f"(проблем: {len(prioritization)}, фаз: {len(roadmap.get('phases') or [])}, источник: {source})"
     )
     return payload
-
 
 # ---------------------------------------------------------------------------
 # 4. CLI

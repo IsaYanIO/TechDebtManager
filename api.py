@@ -10,6 +10,7 @@ clone -> SonarQube -> GigaChat. Задачи выполняются в фоно�
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -117,6 +118,10 @@ COMPARISON_METRICS = (
 PROJECT_KEY_MAX = 100
 # Ветка в ключе проекта: <проект>-<владелец>-<репозиторий>--<ветка>.
 BRANCH_SEPARATOR = "--"
+SONAR_DATA_FILENAME = "sonar_full_data.json"
+GIGACHAT_REPORT_FILENAME = "gigachat_explanations.txt"
+USER_NOT_FOUND = "Пользователь не найден"
+PROJECT_NOT_FOUND = "Проект не найден в истории"
 
 
 class CheckRequest(BaseModel):
@@ -234,7 +239,7 @@ def _as_number(value):
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number or number in (float("inf"), float("-inf")):
+    if math.isnan(number) or math.isinf(number):
         return None
     return int(number) if number.is_integer() else round(number, 2)
 
@@ -311,39 +316,49 @@ def snapshot_for_previous_run(project_key, run_entry):
     return None
 
 
+def _comparison_change(key, group, direction, previous_snapshot, current_snapshot):
+    before = _as_number((previous_snapshot.get(group) or {}).get(key))
+    after = _as_number((current_snapshot.get(group) or {}).get(key))
+    if before is None and after is None:
+        return None
+    delta = None
+    delta_percent = None
+    if before is not None and after is not None:
+        delta = round(after - before, 2)
+        if before != 0:
+            delta_percent = round((after - before) / abs(before) * 100, 1)
+    return {
+        "key": key,
+        "before": before,
+        "after": after,
+        "delta": delta,
+        "delta_percent": delta_percent,
+        "direction": direction,
+    }
+
+
+def _lead_time_delta(before, after):
+    if before is None or after is None:
+        return None, None
+    delta = round(after - before, 2)
+    if before == 0:
+        return delta, None
+    return delta, round((after - before) / before * 100, 1)
+
+
 def build_comparison(current_snapshot, previous_snapshot, previous_entry, current_entry):
     """Сравнение метрик двух последних проверок и цель по Change lead time (−15%)."""
     changes = []
     for key, group, direction in COMPARISON_METRICS:
-        before = _as_number((previous_snapshot.get(group) or {}).get(key))
-        after = _as_number((current_snapshot.get(group) or {}).get(key))
-        if before is None and after is None:
-            continue
-        delta = None
-        delta_percent = None
-        if before is not None and after is not None:
-            delta = round(after - before, 2)
-            if before != 0:
-                delta_percent = round((after - before) / abs(before) * 100, 1)
-        changes.append(
-            {
-                "key": key,
-                "before": before,
-                "after": after,
-                "delta": delta,
-                "delta_percent": delta_percent,
-                "direction": direction,
-            }
+        change = _comparison_change(
+            key, group, direction, previous_snapshot, current_snapshot
         )
+        if change is not None:
+            changes.append(change)
 
     lead_before = _as_number(previous_snapshot.get("change_lead_time_hours"))
     lead_after = _as_number(current_snapshot.get("change_lead_time_hours"))
-    lead_delta = None
-    lead_delta_percent = None
-    if lead_before is not None and lead_after is not None:
-        lead_delta = round(lead_after - lead_before, 2)
-        if lead_before != 0:
-            lead_delta_percent = round((lead_after - lead_before) / lead_before * 100, 1)
+    lead_delta, lead_delta_percent = _lead_time_delta(lead_before, lead_after)
 
     return {
         "available": True,
@@ -369,7 +384,6 @@ def build_comparison(current_snapshot, previous_snapshot, previous_entry, curren
         },
         "metrics": changes,
     }
-
 
 def save_project_result(
     project_key, repo, duration_seconds, issues, repo_url=None, branch=None,
@@ -584,6 +598,26 @@ def release_missing_repos(components, prefix):
     auth.release_project_repos_many(missing)
 
 
+def _project_item(key, entry, files, all_runs, component=None):
+    entry = entry or {}
+    component = component or {}
+    return {
+        "project_key": key,
+        "directory": entry.get("directory") or safe_dir_name(key),
+        "repo": entry.get("repo") or repo_from_project_key(key),
+        "repo_url": repo_url_from_entry(entry, key),
+        "branch": entry.get("branch") or workspace_branch(entry, key),
+        "scanned_at": entry.get("scanned_at") or component.get("lastAnalysisDate"),
+        "run": entry.get("run"),
+        "duration_seconds": entry.get("duration_seconds"),
+        "sla_met": entry.get("sla_met"),
+        "issues": entry.get("issues"),
+        "has_data": SONAR_DATA_FILENAME in files,
+        "has_report": GIGACHAT_REPORT_FILENAME in files,
+        "runs": all_runs.get(key, []),
+    }
+
+
 def build_projects_list():
     """История проверок: сохранённые отчёты (data/projects) + все проекты из SonarQube."""
     saved = {
@@ -606,53 +640,17 @@ def build_projects_list():
         if not key or not key.startswith(prefix) or key in hidden:
             continue
         seen.add(key)
-        entry = saved.get(key) or {}
-        files = all_files.get(key, set())
-        directory = entry.get("directory") or safe_dir_name(key)
         items.append(
-            {
-                "project_key": key,
-                "directory": directory,
-                "repo": entry.get("repo") or repo_from_project_key(key),
-                "repo_url": repo_url_from_entry(entry, key),
-                "branch": entry.get("branch") or workspace_branch(entry, key),
-                "scanned_at": entry.get("scanned_at") or component.get("lastAnalysisDate"),
-                "run": entry.get("run"),
-                "duration_seconds": entry.get("duration_seconds"),
-                "sla_met": entry.get("sla_met"),
-                "issues": entry.get("issues"),
-                "has_data": "sonar_full_data.json" in files,
-                "has_report": "gigachat_explanations.txt" in files,
-                "runs": all_runs.get(key, []),
-            }
+            _project_item(key, saved.get(key), all_files.get(key, set()), all_runs, component)
         )
 
     for key, entry in saved.items():
         if key in seen or key in hidden:
             continue
-        files = all_files.get(key, set())
-        directory = entry.get("directory") or safe_dir_name(key)
-        items.append(
-            {
-                "project_key": key,
-                "directory": directory,
-                "repo": entry.get("repo") or repo_from_project_key(key),
-                "repo_url": repo_url_from_entry(entry, key),
-                "branch": entry.get("branch") or workspace_branch(entry, key),
-                "scanned_at": entry.get("scanned_at"),
-                "run": entry.get("run"),
-                "duration_seconds": entry.get("duration_seconds"),
-                "sla_met": entry.get("sla_met"),
-                "issues": entry.get("issues"),
-                "has_data": "sonar_full_data.json" in files,
-                "has_report": "gigachat_explanations.txt" in files,
-                "runs": all_runs.get(key, []),
-            }
-        )
+        items.append(_project_item(key, entry, all_files.get(key, set()), all_runs))
 
     items.sort(key=lambda item: item.get("scanned_at") or "", reverse=True)
     return items
-
 
 def user_allows_dotnet_build(user_id):
     """Сборка .NET (dotnet build) разрешена только администратору.
@@ -674,181 +672,195 @@ def resolve_dotnet_build(user_id, requested=None):
     return user_allows_dotnet_build(user_id) and requested is not False
 
 
+def _scan_settings():
+    sonar_token = pipeline.read_setting("SONAR_TOKEN")
+    credentials = pipeline.read_setting("GIGACHAT_CREDENTIALS")
+    if not sonar_token:
+        raise pipeline.PipelineError(
+            "Не задан SONAR_TOKEN. Добавьте токен SonarQube в .env и перезапустите API."
+        )
+    if not credentials:
+        raise pipeline.PipelineError(
+            "Не задан GIGACHAT_CREDENTIALS. Добавьте ключ GigaChat в .env и перезапустите API."
+        )
+    return sonar_token, credentials
+
+
+def _write_empty_report(sonar_error):
+    no_issue_text = "SonarQube и Semgrep не нашли проблем в проекте.\n"
+    if sonar_error:
+        no_issue_text = (
+            f"SonarQube не выполнил анализ: {sonar_error}\n"
+            "Semgrep не нашёл проблем в проекте.\n"
+        )
+    pipeline.GIGACHAT_REPORT_PATH.write_text(no_issue_text, encoding="utf-8")
+    pipeline.persist_roadmap(
+        [],
+        {"summary": "Проблем не найдено.", "phases": []},
+        pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL),
+        "empty",
+    )
+
+
+def _generate_reports(job_id, issues, sonar_error, credentials, cancel_event):
+    if not issues:
+        _write_empty_report(sonar_error)
+        return
+    model = pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL)
+    update_job(
+        job_id,
+        stage="planning",
+        message="ML-модель и GigaChat оценивают риски, приоритеты и строят roadmap",
+    )
+    pipeline.prioritize_and_build_roadmap(
+        pipeline.SONAR_DATA_PATH,
+        pipeline.ROADMAP_PATH,
+        credentials,
+        model,
+        cancel_event=cancel_event,
+    )
+    ensure_not_cancelled(cancel_event)
+    update_job(
+        job_id,
+        stage="analyzing",
+        message="GigaChat объясняет каждый пункт и предлагает рефакторинг",
+    )
+    pipeline.explain_and_rank_with_gigachat(
+        pipeline.SONAR_DATA_PATH,
+        pipeline.GIGACHAT_REPORT_PATH,
+        credentials,
+        model,
+        cancel_event=cancel_event,
+    )
+
+
+def _job_result(owner, repo, resolved_key, entry, issues, semgrep_issues, branch_name, profile, duration_seconds, sla_met):
+    return {
+        "repo": f"{owner}/{repo}",
+        "project_key": resolved_key,
+        "directory": entry["directory"],
+        "issues": len(issues),
+        "semgrep_issues": semgrep_issues,
+        "duration_seconds": duration_seconds,
+        "sla_met": sla_met,
+        "sla_limit_seconds": CHECK_SLA_SECONDS,
+        "scanned_at": entry["scanned_at"],
+        "branch": branch_name,
+        "profile": pipeline.profile_summary(profile),
+    }
+
+
+def _perform_check(job_id, started, repo_url, branch, git_token, user_id, repo_key, allow_dotnet_build, cancel_event, state):
+    ensure_not_cancelled(cancel_event)
+    _host, owner, repo = pipeline.parse_repo_url(repo_url)
+    update_job(
+        job_id,
+        status="running",
+        stage="cloning",
+        message=f"Клонирую {owner}/{repo} в workspace/",
+        started_at=now(),
+    )
+    destination = pipeline.clone_repository(
+        repo_url,
+        token=git_token or "",
+        branch=branch,
+        force=True,
+        cancel_event=cancel_event,
+    )
+    sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
+    sonar_token, credentials = _scan_settings()
+    profile = pipeline.detect_project_profile(destination)
+    update_job(
+        job_id,
+        stage="scanning",
+        message=(
+            f"Тип проекта: {pipeline.sonar_profile_summary(profile)}. "
+            "SonarQube проверяет код: жду сервер и запускаю sonar-scanner"
+        ),
+    )
+    ensure_not_cancelled(cancel_event)
+    if not pipeline.wait_for_sonarqube(sonar_url, timeout=600, cancel_event=cancel_event):
+        raise pipeline.PipelineError(
+            f"SonarQube недоступен по адресу {sonar_url}. Проверьте сервис sonarqube."
+        )
+    # Ключ проекта содержит ветку: проверки разных веток ложатся в разные
+    # проекты SonarQube.
+    branch_name = pipeline.git_branch_name(destination) or branch
+    resolved_key = project_key_for(owner, repo, branch_name)
+    state["project_key"] = resolved_key
+    # Сборка .NET (dotnet build) выполняет код из репозитория. Разрешаем её
+    # только при проверке пользователем с ролью «admin».
+    allow_dotnet_build = resolve_dotnet_build(user_id, allow_dotnet_build)
+    ensure_not_cancelled(cancel_event)
+    result = pipeline.analyze_source(
+        destination,
+        resolved_key,
+        sonar_url,
+        sonar_token,
+        cancel_event=cancel_event,
+        profile=profile,
+        notify=lambda stage, message: update_job(job_id, stage=stage, message=message),
+        options={
+            "repo_url": repo_url,
+            "branch": branch,
+            "token": git_token or "",
+            "sonar_timeout": 600,
+            "allow_dotnet_build": allow_dotnet_build,
+        },
+    )
+    payload = result["payload"]
+    issues = payload.get("issues") or []
+    semgrep_issues = len(
+        [item for item in issues if isinstance(item, dict) and item.get("source") == "semgrep"]
+    )
+    ensure_not_cancelled(cancel_event)
+    _generate_reports(job_id, issues, result["sonar_error"], credentials, cancel_event)
+    ensure_not_cancelled(cancel_event)
+    duration_seconds = int(round(time.monotonic() - started))
+    sla_met = duration_seconds <= CHECK_SLA_SECONDS
+    if not sla_met:
+        pipeline.log(
+            f"⚠️  Проверка превысила SLA {CHECK_SLA_SECONDS} с: {duration_seconds} с"
+        )
+    entry = save_project_result(
+        project_key=resolved_key,
+        repo=f"{owner}/{repo}",
+        duration_seconds=duration_seconds,
+        issues=len(issues),
+        repo_url=repo_url,
+        branch=branch_name,
+        sla_met=sla_met,
+        actor_id=user_id,
+    )
+    if user_id is not None and repo_key:
+        auth.record_user_repo(user_id, resolved_key)
+    # Отчёт уже в базе: рабочие файлы этапов больше не нужны.
+    pipeline.cleanup_stage_files()
+    return _job_result(
+        owner, repo, resolved_key, entry, issues, semgrep_issues,
+        branch_name, profile, duration_seconds, sla_met,
+    )
+
+
 def run_job(
-    job_id, repo_url, branch, git_token, project_key=None, cancel_event=None,
+    job_id, repo_url, branch, git_token, cancel_event=None,
     user_id=None, repo_key=None, allow_dotnet_build=None,
 ):
     global _active_job_id
     started = time.monotonic()
-    project_key = None
+    state = {"project_key": None}
     try:
-        ensure_not_cancelled(cancel_event)
-        _host, owner, repo = pipeline.parse_repo_url(repo_url)
-
-        update_job(
-            job_id,
-            status="running",
-            stage="cloning",
-            message=f"Клонирую {owner}/{repo} в workspace/",
-            started_at=now(),
+        job_result = _perform_check(
+            job_id, started, repo_url, branch, git_token,
+            user_id, repo_key, allow_dotnet_build, cancel_event, state,
         )
-        destination = pipeline.clone_repository(
-            repo_url,
-            token=git_token or "",
-            branch=branch,
-            force=True,
-            cancel_event=cancel_event,
-        )
-
-        sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
-        sonar_token = pipeline.read_setting("SONAR_TOKEN")
-        credentials = pipeline.read_setting("GIGACHAT_CREDENTIALS")
-
-        if not sonar_token:
-            raise pipeline.PipelineError(
-                "Не задан SONAR_TOKEN. Добавьте токен SonarQube в .env и перезапустите API."
-            )
-        if not credentials:
-            raise pipeline.PipelineError(
-                "Не задан GIGACHAT_CREDENTIALS. Добавьте ключ GigaChat в .env и перезапустите API."
-            )
-
-        profile = pipeline.detect_project_profile(destination)
-        update_job(
-            job_id,
-            stage="scanning",
-            message=(
-                f"Тип проекта: {pipeline.sonar_profile_summary(profile)}. "
-                "SonarQube проверяет код: жду сервер и запускаю sonar-scanner"
-            ),
-        )
-        ensure_not_cancelled(cancel_event)
-        if not pipeline.wait_for_sonarqube(
-            sonar_url, timeout=600, cancel_event=cancel_event
-        ):
-            raise pipeline.PipelineError(
-                f"SonarQube недоступен по адресу {sonar_url}. Проверьте сервис sonarqube."
-            )
-
-        # Ключ проекта содержит ветку: проверки разных веток ложатся в разные
-        # проекты SonarQube.
-        branch_name = pipeline.git_branch_name(destination) or branch
-        project_key = project_key_for(owner, repo, branch_name)
-
-        def notify_stage(stage, message):
-            update_job(job_id, stage=stage, message=message)
-
-        # Сборка .NET (dotnet build) выполняет код из репозитория. Разрешаем её
-        # только при проверке пользователем с ролью «admin». Администратор может
-        # выключить сборку для этой проверки флажком (allow_dotnet_build=False).
-        allow_dotnet_build = resolve_dotnet_build(user_id, allow_dotnet_build)
-
-        ensure_not_cancelled(cancel_event)
-        result = pipeline.analyze_source(
-            destination,
-            project_key,
-            sonar_url,
-            sonar_token,
-            cancel_event=cancel_event,
-            profile=profile,
-            repo_url=repo_url,
-            branch=branch,
-            token=git_token or "",
-            sonar_timeout=600,
-            notify=notify_stage,
-            allow_dotnet_build=allow_dotnet_build,
-        )
-        payload = result["payload"]
-        sonar_error = result["sonar_error"]
-        issues = payload.get("issues") or []
-        semgrep_issues = len(
-            [item for item in issues if isinstance(item, dict) and item.get("source") == "semgrep"]
-        )
-
-        ensure_not_cancelled(cancel_event)
-        if issues:
-            model = pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL)
-            update_job(
-                job_id,
-                stage="planning",
-                message="ML-модель и GigaChat оценивают риски, приоритеты и строят roadmap",
-            )
-            pipeline.prioritize_and_build_roadmap(
-                pipeline.SONAR_DATA_PATH,
-                pipeline.ROADMAP_PATH,
-                credentials,
-                model,
-                cancel_event=cancel_event,
-            )
-            ensure_not_cancelled(cancel_event)
-            update_job(
-                job_id,
-                stage="analyzing",
-                message="GigaChat объясняет каждый пункт и предлагает рефакторинг",
-            )
-            pipeline.explain_and_rank_with_gigachat(
-                pipeline.SONAR_DATA_PATH,
-                pipeline.GIGACHAT_REPORT_PATH,
-                credentials,
-                model,
-                cancel_event=cancel_event,
-            )
-        else:
-            no_issue_text = "SonarQube и Semgrep не нашли проблем в проекте.\n"
-            if sonar_error:
-                no_issue_text = (
-                    f"SonarQube не выполнил анализ: {sonar_error}\n"
-                    "Semgrep не нашёл проблем в проекте.\n"
-                )
-            pipeline.GIGACHAT_REPORT_PATH.write_text(no_issue_text, encoding="utf-8")
-            pipeline.persist_roadmap(
-                [],
-                {"summary": "Проблем не найдено.", "phases": []},
-                pipeline.read_setting("GIGACHAT_MODEL", pipeline.DEFAULT_GIGACHAT_MODEL),
-                "empty",
-            )
-
-        ensure_not_cancelled(cancel_event)
-        duration_seconds = int(round(time.monotonic() - started))
-        sla_met = duration_seconds <= CHECK_SLA_SECONDS
-        if not sla_met:
-            pipeline.log(
-                f"⚠️  Проверка превысила SLA {CHECK_SLA_SECONDS} с: {duration_seconds} с"
-            )
-        entry = save_project_result(
-            project_key=project_key,
-            repo=f"{owner}/{repo}",
-            duration_seconds=duration_seconds,
-            issues=len(issues),
-            repo_url=repo_url,
-            branch=branch_name,
-            sla_met=sla_met,
-            actor_id=user_id,
-        )
-        if user_id is not None and repo_key:
-            auth.record_user_repo(user_id, repo_key, project_key)
-        # Отчёт уже в базе: рабочие файлы этапов больше не нужны.
-        pipeline.cleanup_stage_files()
-
         update_job(
             job_id,
             status="done",
             stage="done",
             message="Проверка завершена",
             finished_at=now(),
-            result={
-                "repo": f"{owner}/{repo}",
-                "project_key": project_key,
-                "directory": entry["directory"],
-                "issues": len(issues),
-                "semgrep_issues": semgrep_issues,
-                "duration_seconds": duration_seconds,
-                "sla_met": sla_met,
-                "sla_limit_seconds": CHECK_SLA_SECONDS,
-                "scanned_at": entry["scanned_at"],
-                "branch": branch_name,
-                "profile": pipeline.profile_summary(profile),
-            },
+            result=job_result,
         )
     except pipeline.JobCancelled:
         # Результат этой проверки не сохраняется: в базе остаётся предыдущая.
@@ -858,7 +870,7 @@ def run_job(
             stage="cancelled",
             message=(
                 "Проверка отменена. Предыдущий результат сохранён."
-                if project_key
+                if state["project_key"]
                 else "Проверка отменена."
             ),
             error=None,
@@ -878,7 +890,6 @@ def run_job(
         with _lock:
             _cancel_events.pop(job_id, None)
             _active_job_id = None
-
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=50)
@@ -1037,9 +1048,9 @@ def current_admin(user=Depends(current_user)):
 
 # Файлы проекта, которые можно получить только с доступом к репозиторию.
 PROJECT_DATA_FILES = (
-    "sonar_full_data.json",
+    SONAR_DATA_FILENAME,
     "semgrep_full_data.json",
-    "gigachat_explanations.txt",
+    GIGACHAT_REPORT_FILENAME,
     "roadmap.json",
     "comparison.json",
 )
@@ -1186,7 +1197,7 @@ def admin_audit_log(limit: int = 100, _admin=Depends(current_admin)):
 def admin_user_plan_history(user_id: int, _admin=Depends(current_admin)):
     """История смены тарифов пользователя."""
     if auth.get_user(user_id) is None:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+        raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
     return {"history": auth.list_plan_history(user_id)}
 
 
@@ -1218,13 +1229,42 @@ def admin_create_user(payload: AdminUserCreate, _admin=Depends(current_admin)):
     return user
 
 
+def _change_user_role(user_id, target, admin, role):
+    if target["role"] == "admin" and role != "admin":
+        if target["id"] == admin["id"]:
+            raise HTTPException(
+                status_code=400, detail="Нельзя снять роль с самого себя"
+            )
+        if auth.count_admins() <= 1:
+            raise HTTPException(
+                status_code=400, detail="В системе должен остаться администратор"
+            )
+    updated = auth.update_user_role(user_id, role, actor_id=admin["id"])
+    if updated is None:
+        raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
+    return updated
+
+
+def _change_user_plan(user_id, plan, new_role, admin):
+    if new_role == "admin":
+        raise HTTPException(
+            status_code=400, detail="У администратора тариф автоматический"
+        )
+    try:
+        changed_plan = auth.update_user_plan(user_id, plan, actor_id=admin["id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if changed_plan is None:
+        raise HTTPException(status_code=400, detail="Тариф не изменён")
+
+
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(
     user_id: int, payload: AdminUserUpdate, admin=Depends(current_admin)
 ):
     target = auth.get_user(user_id)
     if target is None:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+        raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
 
     requested_role = (
         payload.role.strip().lower() if payload.role is not None
@@ -1241,49 +1281,25 @@ def admin_update_user(
         role = payload.role.strip().lower()
         if role not in auth.ROLE_CODES:
             raise HTTPException(status_code=400, detail="Неизвестная роль")
-        if target["role"] == "admin" and role != "admin":
-            if target["id"] == admin["id"]:
-                raise HTTPException(
-                    status_code=400, detail="Нельзя снять роль с самого себя"
-                )
-            if auth.count_admins() <= 1:
-                raise HTTPException(
-                    status_code=400, detail="В системе должен остаться администратор"
-                )
-        updated = auth.update_user_role(user_id, role, actor_id=admin["id"])
-        if updated is None:
-            raise HTTPException(status_code=404, detail="Пользователь не найден")
-        result.update(updated)
+        result.update(_change_user_role(user_id, target, admin, role))
         new_role = role
 
     if payload.plan is not None:
-        if new_role == "admin":
-            raise HTTPException(
-                status_code=400, detail="У администратора тариф автоматический"
-            )
-        try:
-            changed_plan = auth.update_user_plan(
-                user_id, payload.plan, actor_id=admin["id"]
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if changed_plan is None:
-            raise HTTPException(status_code=400, detail="Тариф не изменён")
+        _change_user_plan(user_id, payload.plan, new_role, admin)
 
     if payload.password is not None:
         changed = auth.reset_user_password(
             user_id, payload.password, actor_id=admin["id"]
         )
         if changed is None:
-            raise HTTPException(status_code=404, detail="Пользователь не найден")
+            raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
         result["password_reset"] = True
 
     fresh = auth.get_user(user_id)
-    if fresh is not None:
-        fresh.update({k: v for k, v in result.items() if k == "password_reset"})
-        return fresh
-    return result
-
+    if fresh is None:
+        return result
+    fresh.update({k: v for k, v in result.items() if k == "password_reset"})
+    return fresh
 
 @app.post("/api/admin/plans")
 def admin_create_plan(payload: AdminPlanCreate, admin=Depends(current_admin)):
@@ -1317,7 +1333,7 @@ def admin_update_plan(
             actor_id=admin["id"],
         )
     except ValueError as exc:
-        status = 404 if str(exc) == "Тариф не найден" else 400
+        status = 404 if str(exc) == auth.PLAN_NOT_FOUND else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     return plan
 
@@ -1328,7 +1344,7 @@ def admin_delete_plan(code: str, admin=Depends(current_admin)):
     try:
         result = auth.delete_plan(code, actor_id=admin["id"])
     except ValueError as exc:
-        status = 404 if str(exc) == "Тариф не найден" else 400
+        status = 404 if str(exc) == auth.PLAN_NOT_FOUND else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     return result
 
@@ -1337,7 +1353,7 @@ def admin_delete_plan(code: str, admin=Depends(current_admin)):
 def admin_delete_user(user_id: int, admin=Depends(current_admin)):
     target = auth.get_user(user_id)
     if target is None:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+        raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
     if target["id"] == admin["id"]:
         raise HTTPException(status_code=400, detail="Нельзя удалить свою учётную запись")
     if target["role"] == "admin" and auth.count_admins() <= 1:
@@ -1371,7 +1387,7 @@ def admin_grant_repo_access(
         raise HTTPException(status_code=404, detail="Репозиторий не найден")
     target = auth.get_user(payload.user_id)
     if target is None:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+        raise HTTPException(status_code=404, detail=USER_NOT_FOUND)
     if target.get("role") == "admin":
         raise HTTPException(status_code=400, detail="У администратора уже есть доступ")
     if not auth.grant_repo_access(project_key, payload.user_id, actor_id=admin["id"]):
@@ -1416,7 +1432,7 @@ def list_projects(user=Depends(current_user)):
 def delete_project(project_key: str, user=Depends(current_user)):
     """Удаляет проект из истории проверок вместе с сохранёнными отчётами."""
     if "/" in project_key or "\\" in project_key or not is_known_project_key(project_key):
-        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+        raise HTTPException(status_code=404, detail=PROJECT_NOT_FOUND)
     require_project_access(user, project_key)
     if user.get("role") != "admin" and not auth.user_scanned_project(
         user["id"], project_key
@@ -1428,7 +1444,7 @@ def delete_project(project_key: str, user=Depends(current_user)):
 
     entry = auth.get_project(project_key)
     if entry is None:
-        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+        raise HTTPException(status_code=404, detail=PROJECT_NOT_FOUND)
 
     with _lock:
         # Скачанный код проекта тоже больше не нужен.
@@ -1459,9 +1475,9 @@ def prepare_project_data(project_key: str, user=Depends(current_user)):
     require_project_access(user, project_key)
     project = auth.get_project(project_key)
     if project is None:
-        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+        raise HTTPException(status_code=404, detail=PROJECT_NOT_FOUND)
 
-    if auth.get_project_file(project_key, "sonar_full_data.json") is None:
+    if auth.get_project_file(project_key, SONAR_DATA_FILENAME) is None:
         sonar_url = pipeline.read_setting("SONAR_URL", pipeline.DEFAULT_SONAR_URL)
         sonar_token = pipeline.read_setting("SONAR_TOKEN")
         if not sonar_token:
@@ -1472,7 +1488,7 @@ def prepare_project_data(project_key: str, user=Depends(current_user)):
                 project_key, sonar_url, sonar_token, output_path=tmp_path
             )
             auth.save_project_file(
-                project_key, "sonar_full_data.json", tmp_path.read_text(encoding="utf-8")
+                project_key, SONAR_DATA_FILENAME, tmp_path.read_text(encoding="utf-8")
             )
         except pipeline.PipelineError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1483,7 +1499,7 @@ def prepare_project_data(project_key: str, user=Depends(current_user)):
     return {
         "project_key": project_key,
         "directory": project.get("directory") or safe_dir_name(project_key),
-        "has_report": auth.get_project_file(project_key, "gigachat_explanations.txt") is not None,
+        "has_report": auth.get_project_file(project_key, GIGACHAT_REPORT_FILENAME) is not None,
     }
 
 
@@ -1494,7 +1510,7 @@ def project_actions(
     """История действий с репозиторием: кто, что и когда сделал."""
     require_project_access(user, project_key)
     if auth.get_project(project_key) is None:
-        raise HTTPException(status_code=404, detail="Проект не найден в истории")
+        raise HTTPException(status_code=404, detail=PROJECT_NOT_FOUND)
     return {
         "project_key": project_key,
         "actions": auth.list_project_actions(project_key, limit),
@@ -1532,7 +1548,6 @@ def enqueue_check(
     repo_url,
     branch=None,
     git_token="",
-    project_key=None,
     user_id=None,
     repo_key=None,
     allow_dotnet_build=None,
@@ -1543,7 +1558,6 @@ def enqueue_check(
     pipeline.parse_repo_url(repo_url)
     branch = (branch or "").strip() or None
     git_token = (git_token or "").strip() or ""
-    project_key = (project_key or "").strip() or None
 
     with _lock:
         if job_is_active():
@@ -1570,7 +1584,7 @@ def enqueue_check(
     thread = threading.Thread(
         target=run_job,
         args=(
-            job_id, repo_url, branch, git_token, project_key, cancel_event,
+            job_id, repo_url, branch, git_token, cancel_event,
             user_id, repo_key, allow_dotnet_build,
         ),
         daemon=True,
@@ -1579,6 +1593,48 @@ def enqueue_check(
 
     with _lock:
         return dict(_jobs[job_id])
+
+
+def _check_repo_access(user, project_key, repo_key):
+    if user.get("role") == "admin":
+        return
+    if project_key and auth.get_project(project_key) is not None:
+        require_project_access(user, project_key)
+    if auth.other_repo_owner_exists(user["id"], repo_key) and not auth.user_has_repo_access(
+        user["id"], repo_key
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Этот репозиторий уже проверяет другой пользователь. "
+                "Попросите администратора выдать доступ."
+            ),
+        )
+
+
+def _repo_limit_word(max_repos):
+    if max_repos % 10 == 1 and max_repos % 100 != 11:
+        return "репозитория"
+    return "репозиториев"
+
+
+def _check_plan_limit(user, repo_key):
+    if user.get("role") == "admin":
+        return
+    blocked = auth.user_can_scan(user["id"], repo_key)
+    if not blocked:
+        return
+    if blocked.get("reason") != "limit":
+        raise HTTPException(status_code=403, detail=blocked.get("reason"))
+    max_repos = blocked["max_repos"]
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"Лимит тарифа {blocked['plan']}: не больше {max_repos} "
+            f"{_repo_limit_word(max_repos)}. "
+            "Удалите старый репозиторий, чтобы проверить новый."
+        ),
+    )
 
 
 @app.post("/api/check")
@@ -1596,46 +1652,15 @@ def start_check(request: CheckRequest, user=Depends(current_user)):
     repo_key = f"{owner}/{repo}".lower()
 
     # Доступ: чужой репозиторий можно проверить только после выдачи доступа.
-    if user.get("role") != "admin":
-        if project_key and auth.get_project(project_key) is not None:
-            require_project_access(user, project_key)
-        if auth.other_repo_owner_exists(user["id"], repo_key) and not auth.user_has_repo_access(
-            user["id"], repo_key
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Этот репозиторий уже проверяет другой пользователь. "
-                    "Попросите администратора выдать доступ."
-                ),
-            )
-
+    _check_repo_access(user, project_key, repo_key)
     # Лимит тарифа: считаем разные репозитории пользователя.
-    if user.get("role") != "admin":
-        blocked = auth.user_can_scan(user["id"], repo_key)
-        if blocked:
-            if blocked.get("reason") == "limit":
-                max_repos = blocked["max_repos"]
-                word = (
-                    "репозитория"
-                    if max_repos % 10 == 1 and max_repos % 100 != 11
-                    else "репозиториев"
-                )
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Лимит тарифа {blocked['plan']}: не больше {max_repos} {word}. "
-                        "Удалите старый репозиторий, чтобы проверить новый."
-                    ),
-                )
-            raise HTTPException(status_code=403, detail=blocked.get("reason"))
+    _check_plan_limit(user, repo_key)
 
     try:
         job = enqueue_check(
             request.repo_url,
             branch=request.branch,
             git_token=request.git_token or "",
-            project_key=project_key,
             user_id=user["id"],
             repo_key=repo_key,
             allow_dotnet_build=request.allow_dotnet_build,
@@ -1668,6 +1693,37 @@ def verify_webhook(provider, request, body):
     return False
 
 
+def _webhook_payload(body):
+    try:
+        payload = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Ожидается JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Ожидается JSON-объект")
+    return payload
+
+
+def _parse_push_event(provider, request, payload):
+    """Возвращает (repo_url, branch) для push-события или None для других событий."""
+    repo = payload.get("repository") or {}
+    if provider == "github":
+        if request.headers.get("x-github-event") != "push":
+            return None
+        repo_url = repo.get("html_url") or repo.get("clone_url") or ""
+    else:
+        if payload.get("object_kind") != "push":
+            return None
+        repo_url = (
+            repo.get("homepage")
+            or repo.get("git_http_url")
+            or (payload.get("project") or {}).get("web_url")
+            or ""
+        )
+    ref = payload.get("ref") or ""
+    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else None
+    return repo_url, branch
+
+
 @app.post("/api/webhooks/{provider}", status_code=202)
 async def webhook(provider: str, request: Request):
     """Принимает push-событие GitHub/GitLab и запускает проверку репозитория."""
@@ -1678,30 +1734,10 @@ async def webhook(provider: str, request: Request):
     body = await request.body()
     if not verify_webhook(provider, request, body):
         raise HTTPException(status_code=401, detail="Неверная подпись вебхука")
-    try:
-        payload = json.loads(body.decode("utf-8") or "{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise HTTPException(status_code=400, detail="Ожидается JSON")
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Ожидается JSON-объект")
-
-    if provider == "github":
-        if request.headers.get("x-github-event") != "push":
-            return {"status": "ignored", "reason": "Событие не push"}
-        repo = payload.get("repository") or {}
-        repo_url = repo.get("html_url") or repo.get("clone_url") or ""
-    else:
-        if payload.get("object_kind") != "push":
-            return {"status": "ignored", "reason": "Событие не push"}
-        repo = payload.get("repository") or {}
-        repo_url = (
-            repo.get("homepage")
-            or repo.get("git_http_url")
-            or (payload.get("project") or {}).get("web_url")
-            or ""
-        )
-    ref = payload.get("ref") or ""
-    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else None
+    parsed = _parse_push_event(provider, request, _webhook_payload(body))
+    if parsed is None:
+        return {"status": "ignored", "reason": "Событие не push"}
+    repo_url, branch = parsed
 
     try:
         job = enqueue_check(repo_url, branch=branch)
@@ -1747,41 +1783,58 @@ def put_schedule(payload: SchedulePayload, _admin=Depends(current_admin)):
     return auth.save_schedule(payload.model_dump())
 
 
+def _scheduler_cleanup(last_cleanup):
+    if time.monotonic() - last_cleanup >= 3600:
+        auth.delete_expired_sessions()
+        return time.monotonic()
+    return last_cleanup
+
+
+def _run_scheduled_repo(item, default_interval):
+    """Запускает проверку одного репозитория. True — планировщик занят, цикл стоп."""
+    interval = int(item.get("interval_minutes") or 0) * 60 or default_interval
+    last_run = pipeline.iso_to_timestamp(item.get("last_run"))
+    if last_run is not None and time.time() - last_run < interval:
+        return False
+    if job_is_active():
+        return True
+    try:
+        job = enqueue_check(
+            item["repo_url"],
+            branch=item.get("branch"),
+            git_token=item.get("git_token") or "",
+        )
+    except pipeline.PipelineError as exc:
+        pipeline.log(f"⚠️  Расписание: {exc}")
+        auth.set_schedule_last_run(item["repo_url"], now())
+        return False
+    if job is None:
+        return True
+    auth.set_schedule_last_run(item["repo_url"], now())
+    pipeline.log(
+        f"🕒 Плановая проверка: {item['repo_url']} (задача {job['job_id']})"
+    )
+    return False
+
+
+def _run_schedule_once():
+    schedule = auth.get_schedule(include_tokens=True)
+    if not schedule.get("enabled"):
+        return
+    default_interval = int(schedule.get("interval_minutes") or 60) * 60
+    for item in schedule.get("repos") or []:
+        if not isinstance(item, dict) or not item.get("repo_url"):
+            continue
+        if _run_scheduled_repo(item, default_interval):
+            break
+
+
 def scheduler_loop():
     last_cleanup = 0.0
     while not _scheduler_stop.is_set():
         try:
-            if time.monotonic() - last_cleanup >= 3600:
-                auth.delete_expired_sessions()
-                last_cleanup = time.monotonic()
-            schedule = auth.get_schedule(include_tokens=True)
-            if schedule.get("enabled"):
-                default_interval = int(schedule.get("interval_minutes") or 60) * 60
-                for item in schedule.get("repos") or []:
-                    if not isinstance(item, dict) or not item.get("repo_url"):
-                        continue
-                    interval = int(item.get("interval_minutes") or 0) * 60 or default_interval
-                    last_run = pipeline.iso_to_timestamp(item.get("last_run"))
-                    if last_run is not None and time.time() - last_run < interval:
-                        continue
-                    if job_is_active():
-                        break
-                    try:
-                        job = enqueue_check(
-                            item["repo_url"],
-                            branch=item.get("branch"),
-                            git_token=item.get("git_token") or "",
-                        )
-                    except pipeline.PipelineError as exc:
-                        pipeline.log(f"⚠️  Расписание: {exc}")
-                        auth.set_schedule_last_run(item["repo_url"], now())
-                        continue
-                    if job is None:
-                        break
-                    auth.set_schedule_last_run(item["repo_url"], now())
-                    pipeline.log(
-                        f"🕒 Плановая проверка: {item['repo_url']} (задача {job['job_id']})"
-                    )
+            last_cleanup = _scheduler_cleanup(last_cleanup)
+            _run_schedule_once()
         except Exception as exc:  # noqa: BLE001 — планировщик не должен падать
             pipeline.log(f"⚠️  Ошибка планировщика: {exc}")
         _scheduler_stop.wait(30)

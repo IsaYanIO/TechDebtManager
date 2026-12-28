@@ -13,7 +13,7 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     SONAR_SCANNER_HOME=/opt/sonar-scanner \
     SEMGREP_RULES_DIR=/opt/semgrep-rules \
-    PATH=/opt/sonar-scanner/bin:/root/.dotnet/tools:$PATH \
+    PATH=/opt/sonar-scanner/bin:/opt/dotnet-tools:$PATH \
     DOTNET_ROOT=/usr/share/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1
@@ -42,8 +42,8 @@ COPY docker/semgrep/app-types.yml /opt/semgrep-rules/app-types.yml
 # 11.3.0 — последняя версия Scanner for .NET, совместимая с SonarQube 9.9
 # (12.x требует SonarQube 2025.1+).
 RUN ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
-    && dotnet tool install --global dotnet-sonarscanner --version 10.4.1 \
-    && dotnet tool list --global
+    && dotnet tool install --tool-path /opt/dotnet-tools dotnet-sonarscanner --version 10.4.1 \
+    && dotnet tool list --tool-path /opt/dotnet-tools
 
 WORKDIR /app
 
@@ -55,6 +55,13 @@ COPY api.py .
 COPY auth.py .
 COPY priority_ml.py .
 COPY db ./db
+
+# Контейнер работает от непривилегированного пользователя: взлом процесса
+# внутри контейнера не даёт прав root.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/data /app/workspace \
+    && chown -R appuser:appuser /app
+USER appuser
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--help"]

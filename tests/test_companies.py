@@ -9,6 +9,10 @@ import uuid
 
 import auth
 
+COMPANY_ID_QUERY = "SELECT company_id FROM users WHERE id = %s"
+DELETE_COMPANY_QUERY = "DELETE FROM companies WHERE id = %s"
+ROADMAP_FILE = "roadmap.json"
+
 
 def _name(prefix):
     return f"test_{prefix}_{uuid.uuid4().hex[:8]}"
@@ -187,18 +191,18 @@ class CompaniesTest(unittest.TestCase):
         member = self._create_user("member", plan="free")
         with auth.connect() as db:
             shared_id = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (owner["id"],),
             ).fetchone()["company_id"]
             old_id = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (member["id"],),
             ).fetchone()["company_id"]
             db.execute(
                 "UPDATE users SET company_id = %s WHERE id = %s",
                 (shared_id, member["id"]),
             )
-            db.execute("DELETE FROM companies WHERE id = %s", (old_id,))
+            db.execute(DELETE_COMPANY_QUERY, (old_id,))
         self.assertEqual(
             self._scalar(
                 "SELECT count(*) AS n FROM users WHERE company_id = %s",
@@ -214,7 +218,7 @@ class CompaniesTest(unittest.TestCase):
         self.assertTrue(admin_info["plan"]["unlimited"])
         with auth.connect() as db:
             after = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (member["id"],),
             ).fetchone()["company_id"]
         self.assertNotEqual(after, shared_id)
@@ -224,7 +228,7 @@ class CompaniesTest(unittest.TestCase):
         self.assertEqual(auth.get_user(member["id"])["plan"]["code"], "free")
         with auth.connect() as db:
             after = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (member["id"],),
             ).fetchone()["company_id"]
         self.assertNotEqual(after, shared_id)
@@ -273,7 +277,7 @@ class CompaniesTest(unittest.TestCase):
         user = self._create_user("db", plan="free")
         with auth.connect() as db:
             sub_id = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (user["id"],),
             ).fetchone()["company_id"]
 
@@ -292,7 +296,7 @@ class CompaniesTest(unittest.TestCase):
         # Подписку с участниками удалить нельзя.
         with auth.connect() as db:
             with self.assertRaises(Exception):
-                db.execute("DELETE FROM companies WHERE id = %s", (sub_id,))
+                db.execute(DELETE_COMPANY_QUERY, (sub_id,))
             db.rollback()
 
         # Компания без тарифа запрещена.
@@ -327,7 +331,7 @@ class CompaniesTest(unittest.TestCase):
                 (project_key, repo),
             )
         try:
-            auth.record_user_repo(admin["id"], repo, project_key)
+            auth.record_user_repo(admin["id"], project_key)
             self.assertEqual(
                 self._scalar(
                     "SELECT count(*) AS n FROM company_repos"
@@ -347,7 +351,7 @@ class CompaniesTest(unittest.TestCase):
         user = self._create_user("last", plan="free")
         with auth.connect() as db:
             sub_id = db.execute(
-                "SELECT company_id FROM users WHERE id = %s",
+                COMPANY_ID_QUERY,
                 (user["id"],),
             ).fetchone()["company_id"]
         auth.delete_user(user["id"])
@@ -432,7 +436,7 @@ class CompaniesTest(unittest.TestCase):
                 auth.create_company("  ", "free")
         finally:
             with auth.connect() as db:
-                db.execute("DELETE FROM companies WHERE id = %s", (company_id,))
+                db.execute(DELETE_COMPANY_QUERY, (company_id,))
 
     # --- Нормализация ключей и связей ---
 
@@ -487,22 +491,22 @@ class CompaniesTest(unittest.TestCase):
                 (project_id,),
             )
         try:
-            auth.save_project_files(project_key, "run-1", {"roadmap.json": "{}"})
+            auth.save_project_files(project_key, "run-1", {ROADMAP_FILE: "{}"})
             self.assertEqual(
-                auth.get_project_file(project_key, "roadmap.json", "run-1"), "{}"
+                auth.get_project_file(project_key, ROADMAP_FILE, "run-1"), "{}"
             )
             self.assertEqual(
-                auth.get_project_file(project_key, "roadmap.json"), "{}"
+                auth.get_project_file(project_key, ROADMAP_FILE), "{}"
             )
-            self.assertEqual(auth.project_file_names(project_key), {"roadmap.json"})
+            self.assertEqual(auth.project_file_names(project_key), {ROADMAP_FILE})
             self.assertIn(
-                "roadmap.json",
+                ROADMAP_FILE,
                 auth.list_project_file_names().get(project_key, set()),
             )
             auth.save_project_file(project_key, "metrics_snapshot.json", '{"a": 1}')
             self.assertEqual(
                 auth.project_file_names(project_key),
-                {"roadmap.json", "metrics_snapshot.json"},
+                {ROADMAP_FILE, "metrics_snapshot.json"},
             )
 
             with auth.connect() as db:
@@ -539,7 +543,7 @@ class CompaniesTest(unittest.TestCase):
         project_key = f"test-link-{uuid.uuid4().hex[:8]}"
         with auth.connect() as db:
             company_id = db.execute(
-                "SELECT company_id FROM users WHERE id = %s", (first["id"],)
+                COMPANY_ID_QUERY, (first["id"],)
             ).fetchone()["company_id"]
             project_id = db.execute(
                 "INSERT INTO projects (project_key, repo) VALUES (%s, %s)"

@@ -84,7 +84,7 @@ export const LEVELS = {
   low: { label: 'Низко', weight: 3 },
 };
 
-const LOCATION_RE = /^(?<type>[A-Za-z_]+)\s+(?:в|in)\s+(?<file>[^\s:]+):(?<line>\d+)/i;
+const LOCATION_RE = /^(?<type>[a-z_]+)\s+(?:в|in)\s+(?<file>[^\s:]+):(?<line>\d+)/i;
 
 function cleanText(value) {
   return (value || '')
@@ -219,8 +219,7 @@ function matchesTarget(finding, target) {
   if (!target || !finding.file) return false;
   if (target.file.toLowerCase() !== finding.file.toLowerCase()) return false;
   if (target.lines.length && !target.lines.includes(finding.line)) return false;
-  if (target.type && normalizeType(finding.type) !== target.type) return false;
-  return true;
+  return !target.type || normalizeType(finding.type) === target.type;
 }
 
 function buildFinding(header, id) {
@@ -242,22 +241,7 @@ function buildFinding(header, id) {
   };
 }
 
-export function parseGigachatReport(rawText) {
-  const text = String(rawText ?? '').replace(/\r\n?/g, '\n');
-  const sections = splitSections(text);
-
-  const explanationBlocks = collectBlocks(sections[1], explanationHeader);
-  const rankingBlocks = collectBlocks(sections[2], rankingHeader);
-  const recommendationBlocks = collectBlocks(sections[3], recommendationHeader);
-
-  const findings = explanationBlocks.map((block, index) => {
-    const finding = buildFinding(block.header, `finding-${index + 1}`);
-    const body = extractExplanation(block.lines);
-    finding.what = body.what;
-    finding.why = body.why;
-    return finding;
-  });
-
+function applyRanking(findings, rankingBlocks) {
   const findByLocation = (location) =>
     findings.find(
       (item) =>
@@ -277,7 +261,9 @@ export function parseGigachatReport(rawText) {
     finding.level = levelFromPriority(block.priority, finding.type, index);
     finding.rank = index + 1;
   });
+}
 
+function applyRecommendations(findings, recommendationBlocks) {
   const generalRecommendations = [];
   for (const block of recommendationBlocks) {
     const value = cleanText(block.inline || block.lines.join(' '));
@@ -301,16 +287,19 @@ export function parseGigachatReport(rawText) {
         : value;
     }
   }
+  return generalRecommendations;
+}
 
-  findings.sort((a, b) => {
-    if (a.rank && b.rank) return a.rank - b.rank;
-    if (a.rank) return -1;
-    if (b.rank) return 1;
+function compareFindings(a, b) {
+  if (a.rank && b.rank) return a.rank - b.rank;
+  if (a.rank) return -1;
+  if (b.rank) return 1;
 
-    const byLevel = LEVELS[a.level].weight - LEVELS[b.level].weight;
-    return byLevel !== 0 ? byLevel : a.title.localeCompare(b.title, 'ru');
-  });
+  const byLevel = LEVELS[a.level].weight - LEVELS[b.level].weight;
+  return byLevel !== 0 ? byLevel : a.title.localeCompare(b.title, 'ru');
+}
 
+function countFindings(findings) {
   const counts = {
     total: findings.length,
     critical: 0,
@@ -320,17 +309,38 @@ export function parseGigachatReport(rawText) {
     bugs: 0,
     smells: 0,
   };
-
   for (const finding of findings) {
     counts[finding.level] += 1;
     if (finding.type === 'BUG') counts.bugs += 1;
     if (finding.type === 'CODE_SMELL') counts.smells += 1;
   }
+  return counts;
+}
+
+export function parseGigachatReport(rawText) {
+  const text = String(rawText ?? '').replace(/\r\n?/g, '\n');
+  const sections = splitSections(text);
+
+  const explanationBlocks = collectBlocks(sections[1], explanationHeader);
+  const rankingBlocks = collectBlocks(sections[2], rankingHeader);
+  const recommendationBlocks = collectBlocks(sections[3], recommendationHeader);
+
+  const findings = explanationBlocks.map((block, index) => {
+    const finding = buildFinding(block.header, `finding-${index + 1}`);
+    const body = extractExplanation(block.lines);
+    finding.what = body.what;
+    finding.why = body.why;
+    return finding;
+  });
+
+  applyRanking(findings, rankingBlocks);
+  const generalRecommendations = applyRecommendations(findings, recommendationBlocks);
+  findings.sort(compareFindings);
 
   return {
     findings,
     generalRecommendations,
-    counts,
+    counts: countFindings(findings),
     raw: text,
     hasStructure: explanationBlocks.length > 0 || rankingBlocks.length > 0,
   };
