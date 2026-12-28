@@ -87,17 +87,34 @@ def db_config():
     }
 
 
-def connect():
-    import psycopg
-    from psycopg.rows import dict_row
+_pool = None
+_pool_lock = threading.Lock()
 
-    config = db_config()
-    if "conninfo" in config:
-        return psycopg.connect(
-            config["conninfo"], row_factory=dict_row, connect_timeout=5
-        )
-    config["connect_timeout"] = 5
-    return psycopg.connect(**config, row_factory=dict_row)
+
+def _get_pool():
+    """Общий пул соединений: одно TCP-соединение на запрос не открывается."""
+    global _pool
+    if _pool is not None:
+        return _pool
+    with _pool_lock:
+        if _pool is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            config = db_config()
+            conninfo = config.pop("conninfo", "")
+            config["connect_timeout"] = 5
+            config["row_factory"] = dict_row
+            _pool = ConnectionPool(
+                conninfo, kwargs=config, min_size=1, max_size=16,
+                timeout=10, open=True,
+            )
+        return _pool
+
+
+def connect():
+    """Соединение из пула для `with connect() as db:`."""
+    return _get_pool().connection()
 
 
 def _role_id(db, code):
@@ -1651,17 +1668,25 @@ def list_repo_project_keys():
 
 def release_project_repos(project_key):
     """Удаление проекта освобождает место по тарифу и закрывает доступ."""
+    release_project_repos_many([project_key])
+
+
+def release_project_repos_many(project_keys):
+    """Освобождает места и доступы для нескольких проектов одним запросом."""
+    keys = [key for key in project_keys if key]
+    if not keys:
+        return
     with _lock:
         with connect() as db:
             db.execute(
                 "DELETE FROM company_repos sr USING projects p"
-                " WHERE p.id = sr.project_id AND p.project_key = %s",
-                (project_key,),
+                " WHERE p.id = sr.project_id AND p.project_key = ANY(%s)",
+                (keys,),
             )
             db.execute(
                 "DELETE FROM company_access sa USING projects p"
-                " WHERE p.id = sa.project_id AND p.project_key = %s",
-                (project_key,),
+                " WHERE p.id = sa.project_id AND p.project_key = ANY(%s)",
+                (keys,),
             )
 
 
@@ -1850,35 +1875,33 @@ def list_all_projects():
     ]
 
 
-def list_repo_access(project_key):
-    """Кто имеет доступ к проекту: участники компаний-владельцев и получивших доступ."""
+def _repo_access(project_key=None):
+    """Доступы к проекту или ко всем проектам: компании-владельцы и выданные."""
+    query = (
+        "SELECT p.project_key, u.id AS user_id, u.username, r.code AS role,"
+        " (o.company_id IS NOT NULL) AS owner"
+        " FROM projects p"
+        " JOIN ("
+        "   SELECT sr.project_id, sr.company_id FROM company_repos sr"
+        "   UNION"
+        "   SELECT sa.project_id, sa.company_id FROM company_access sa"
+        " ) acc ON acc.project_id = p.id"
+        " JOIN users u ON u.company_id = acc.company_id"
+        " JOIN roles r ON r.id = u.role_id"
+        " LEFT JOIN company_repos o"
+        "   ON o.company_id = acc.company_id AND o.project_id = p.id"
+    )
+    params = ()
+    if project_key is not None:
+        query += " WHERE p.project_key = %s"
+        params = (project_key,)
+    query += " ORDER BY p.project_key, owner DESC, lower(u.username)"
     with _lock:
         with connect() as db:
-            rows = db.execute(
-                """
-                SELECT u.id AS user_id, u.username, r.code AS role,
-                       (o.company_id IS NOT NULL) AS owner
-                FROM (
-                    SELECT sr.company_id FROM company_repos sr
-                    JOIN projects p ON p.id = sr.project_id
-                    WHERE p.project_key = %s
-                    UNION
-                    SELECT sa.company_id FROM company_access sa
-                    JOIN projects p ON p.id = sa.project_id
-                    WHERE p.project_key = %s
-                ) acc
-                JOIN users u ON u.company_id = acc.company_id
-                JOIN roles r ON r.id = u.role_id
-                LEFT JOIN company_repos o
-                    ON o.company_id = acc.company_id
-                    AND o.project_id =
-                        (SELECT id FROM projects WHERE project_key = %s)
-                ORDER BY owner DESC, lower(u.username)
-                """,
-                (project_key, project_key, project_key),
-            ).fetchall()
+            rows = db.execute(query, params).fetchall()
     return [
         {
+            "project_key": row["project_key"],
             "user_id": row["user_id"],
             "username": row["username"],
             "role": row["role"],
@@ -1886,6 +1909,28 @@ def list_repo_access(project_key):
         }
         for row in rows
     ]
+
+
+def _access_entry(row):
+    return {
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "role": row["role"],
+        "owner": row["owner"],
+    }
+
+
+def list_repo_access(project_key):
+    """Кто имеет доступ к проекту: участники компаний-владельцев и получивших доступ."""
+    return [_access_entry(row) for row in _repo_access(project_key)]
+
+
+def list_all_repo_access():
+    """Доступы сразу ко всем проектам одним запросом: {project_key: [...]}."""
+    result = {}
+    for row in _repo_access():
+        result.setdefault(row["project_key"], []).append(_access_entry(row))
+    return result
 
 
 def grant_repo_access(project_key, user_id, actor_id=None):

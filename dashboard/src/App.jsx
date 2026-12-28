@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // Страница и выбранный проект запоминаются в браузере, чтобы перезапуск
 // страницы не возвращал пользователя на главную.
 const VIEW_STORAGE_KEY = 'tdm_view';
@@ -43,13 +43,24 @@ import {
 import CheckDialog from './CheckDialog';
 import ActionHistoryDialog from './ActionHistoryDialog';
 import Login from './Login';
-import Account from './Account';
-import Admin from './Admin';
 import Landing from './Landing';
 import HelpDialog from './HelpDialog';
 import Footer from './Footer';
 import './App.css';
 import './theme-dark.css';
+
+// Админка и личный кабинет грузятся отдельными чанками: страница отчёта
+// не тянет их код.
+const Account = lazy(() => import('./Account'));
+const Admin = lazy(() => import('./Admin'));
+const PAGE_FALLBACK = (
+  <div className="page">
+    <div className="empty empty-loading">
+      <span className="loader-ring" aria-hidden="true" />
+      Загружаю…
+    </div>
+  </div>
+);
 
 // Секция отчёта, которую можно свернуть кнопкой-заголовком.
 function CollapsibleSection({ title, subtitle, actions, children, defaultOpen = true }) {
@@ -738,24 +749,28 @@ function App() {
 
   if (view === 'admin' && user.role === 'admin') {
     return (
-      <Admin
-        user={user}
-        onHome={goLanding}
-        onDashboard={goDashboard}
-        onAccount={() => setView('account')}
-      />
+      <Suspense fallback={PAGE_FALLBACK}>
+        <Admin
+          user={user}
+          onHome={goLanding}
+          onDashboard={goDashboard}
+          onAccount={() => setView('account')}
+        />
+      </Suspense>
     );
   }
 
   if (view === 'account') {
     return (
-      <Account
-        user={user}
-        onLogout={handleLogout}
-        onHome={goLanding}
-        onDashboard={goDashboard}
-        onAdmin={user.role === 'admin' ? () => setView('admin') : null}
-      />
+      <Suspense fallback={PAGE_FALLBACK}>
+        <Account
+          user={user}
+          onLogout={handleLogout}
+          onHome={goLanding}
+          onDashboard={goDashboard}
+          onAdmin={user.role === 'admin' ? () => setView('admin') : null}
+        />
+      </Suspense>
     );
   }
 

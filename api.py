@@ -576,9 +576,12 @@ def release_missing_repos(components, prefix):
     if not components:
         return
     keys = {item.get("key") for item in components if item.get("key")}
-    for key in auth.list_repo_project_keys():
-        if key.startswith(prefix) and key not in keys:
-            auth.release_project_repos(key)
+    missing = [
+        key
+        for key in auth.list_repo_project_keys()
+        if key.startswith(prefix) and key not in keys
+    ]
+    auth.release_project_repos_many(missing)
 
 
 def build_projects_list():
@@ -1353,8 +1356,9 @@ class RepoAccessGrant(BaseModel):
 def admin_list_repos(_admin=Depends(current_admin)):
     """Репозитории и списки тех, у кого есть к ним доступ."""
     projects = auth.list_all_projects()
+    access = auth.list_all_repo_access()
     for project in projects:
-        project["access"] = auth.list_repo_access(project["project_key"])
+        project["access"] = access.get(project["project_key"], [])
     return {"projects": projects}
 
 
