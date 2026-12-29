@@ -507,6 +507,8 @@ function HeroHeader({
   handleDeleteProject,
   deleting,
   projectActionError,
+  onDownloadReport,
+  downloadingReport,
   report,
   kpis,
 }) {
@@ -668,6 +670,17 @@ function HeroHeader({
                 onClick={() => openCheck(activeProject)}
               >
                 Перепроверить
+              </button>
+            )}
+
+            {activeProject && (
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={onDownloadReport}
+                disabled={downloadingReport}
+              >
+                {downloadingReport ? 'Готовлю PDF…' : 'Скачать отчёт'}
               </button>
             )}
 
@@ -1401,6 +1414,7 @@ function App() {
   const [runFilter, setRunFilter] = useState('all');
   const [historyEmpty, setHistoryEmpty] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [downloadingReport, setDownloadingReport] = useState(false);
   const [projectActionError, setProjectActionError] = useState('');
   const [view, setView] = useState(readStoredView);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1610,6 +1624,7 @@ function App() {
     activeProject,
     projectRunsList,
     latestRun,
+    activeRunId,
     scanDuration,
     scannedAt,
     branchName,
@@ -1649,6 +1664,60 @@ function App() {
   const kpis = buildKpis(report, metrics);
 
   const activeProjectLabel = projectLabel(activeProject);
+
+  // PDF собирается в браузере: модуль грузится только по нажатию кнопки.
+  const handleDownloadReport = useCallback(async () => {
+    if (!data || downloadingReport) return;
+    setDownloadingReport(true);
+    setProjectActionError('');
+    try {
+      const { downloadReportPdf } = await import('./reportPdf');
+      await downloadReportPdf({
+        project: activeProject,
+        projectKey: activeProject?.project_key ?? sonar?.project_key ?? null,
+        runId: activeRunId,
+        report,
+        sonar,
+        semgrep,
+        roadmapData,
+        comparisonData,
+        repoMetrics,
+        kpis,
+        qualityGate,
+        lastCommit,
+        scannedAt,
+        scanDuration,
+        branchName,
+        findings,
+        sonarIssues,
+        metrics,
+      });
+    } catch (err) {
+      setProjectActionError(`Не удалось скачать отчёт: ${err.message}`);
+    } finally {
+      setDownloadingReport(false);
+    }
+  }, [
+    activeProject,
+    activeRunId,
+    branchName,
+    comparisonData,
+    data,
+    downloadingReport,
+    findings,
+    kpis,
+    lastCommit,
+    metrics,
+    qualityGate,
+    report,
+    repoMetrics,
+    roadmapData,
+    scanDuration,
+    scannedAt,
+    semgrep,
+    sonar,
+    sonarIssues,
+  ]);
 
   return (
     <AppGate
@@ -1691,6 +1760,8 @@ function App() {
             handleDeleteProject={handleDeleteProject}
             deleting={deleting}
             projectActionError={projectActionError}
+            onDownloadReport={handleDownloadReport}
+            downloadingReport={downloadingReport}
             report={report}
             kpis={kpis}
           />
@@ -1743,7 +1814,7 @@ function App() {
         session={checkSession}
         initialRepo={rescanProject?.repo_url || ''}
         projectKey={rescanProject?.project_key || null}
-        isAdmin={user.role === 'admin'}
+        isAdmin={user?.role === 'admin'}
       />
 
       <ActionHistoryDialog
