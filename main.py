@@ -372,7 +372,26 @@ def _validate_branch_name(branch):
         raise PipelineError(f"Некорректное имя ветки: {branch!r}")
 
 
+def cleanup_stale_dirs(name=None):
+    """Удаляет копии workspace/<repo>.stale-<ts>, оставшиеся после ошибки прав.
+
+    Без name чистит все такие копии во всём workspace (вызывается при старте).
+    """
+    if not WORKSPACE_DIR.is_dir():
+        return
+    mask = f"{name}.stale-*" if name else "*.stale-*"
+    for stale in WORKSPACE_DIR.glob(mask):
+        if not stale.is_dir():
+            continue
+        try:
+            shutil.rmtree(stale)
+            log(f"🧹 Удалена старая копия {stale.name}")
+        except OSError:
+            log(f"⚠️  Не удалось удалить старую копию {stale.name}")
+
+
 def _prepare_destination(dest, force):
+    cleanup_stale_dirs(dest.name)
     if dest.exists() and any(dest.iterdir()):
         inside_workspace = WORKSPACE_DIR.resolve() in dest.parents
         if not (force or inside_workspace):
@@ -380,7 +399,20 @@ def _prepare_destination(dest, force):
                 f"Папка {dest} уже существует. Используйте --force, чтобы перезаписать её."
             )
         log(f"♻️  Очищаю {dest}")
-        shutil.rmtree(dest)
+        try:
+            shutil.rmtree(dest)
+        except OSError as exc:
+            # Старая папка могла остаться от запуска под другим пользователем
+            # (например, root). Переименовываем её рядом и клонируем заново.
+            stale = dest.with_name(f"{dest.name}.stale-{int(time.time())}")
+            try:
+                dest.rename(stale)
+            except OSError:
+                raise PipelineError(
+                    f"Нет прав удалить папку {dest}: {exc}. "
+                    "Удалите её вручную или смените владельца на uid 10001."
+                ) from exc
+            log(f"⚠️  Не удалось удалить {dest}, перенёс в {stale.name}")
     dest.mkdir(parents=True, exist_ok=True)
 
 
@@ -3886,6 +3918,7 @@ def cmd_all(args):
 
 def main(argv=None):
     load_env_file(BASE_DIR / ".env")
+    cleanup_stale_dirs()
     parser = build_parser()
     args = parser.parse_args(argv)
 

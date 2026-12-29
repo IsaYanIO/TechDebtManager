@@ -1843,6 +1843,7 @@ def scheduler_loop():
 @app.on_event("startup")
 def start_scheduler():
     global _scheduler_thread
+    pipeline.cleanup_stale_dirs()
     if _scheduler_thread is not None and _scheduler_thread.is_alive():
         return
     _scheduler_stop.clear()
